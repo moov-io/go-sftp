@@ -18,7 +18,7 @@ type ClientConfig struct {
 	// MaxConnectionAge is the maximum time that the client uses one SSH connection.
 	// The SSH library checks the server host key only during the SSH handshake. Thus a
 	// client that keeps one connection open does not see a host key that changes
-	// on the server. When the connection is older than MaxConnectionAge, the next
+	// on the server. When the connection is at least MaxConnectionAge old, the next
 	// client call closes it and connects again. The new handshake checks the host key
 	// again, and a key that does not match causes ErrHostKeyMismatch.
 	//

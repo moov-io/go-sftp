@@ -79,7 +79,7 @@ type client struct {
 	retired    []*session
 	generation uint64 // incremented by Close
 	dialCancel func() // stops the connection attempt that is in progress, if any
-	opGen      uint64 // generation when the call in progress got its connection; guarded by mu
+	opGen      uint64 // generation when the call in progress got its connection; guarded by stateMu
 
 	now func() time.Time // for tests; nil uses time.Now
 }
@@ -140,6 +140,12 @@ func (c *client) connection() (*sftp.Client, error) {
 //
 // session must be called within a mutex lock (c.mu). It locks c.stateMu only for short steps.
 func (c *client) session() (*session, error) {
+	return c.sessionAt(nil)
+}
+
+// sessionAt is session, except that when wantGen is not nil it returns an error
+// if Close ran after the generation *wantGen. It must be called within c.mu.
+func (c *client) sessionAt(wantGen *uint64) (*session, error) {
 	if c == nil {
 		return nil, errors.New("nil client / config")
 	}
@@ -163,6 +169,9 @@ func (c *client) session() (*session, error) {
 	}
 	gen := c.generation
 	c.stateMu.Unlock()
+	if wantGen != nil && gen != *wantGen {
+		return nil, errors.New("sftp: client closed")
+	}
 
 	if s != nil {
 		// Verify the connection works and if not drop through and reconnect
@@ -226,6 +235,9 @@ func (c *client) session() (*session, error) {
 		if conn != nil {
 			go conn.Close()
 		}
+		if ctx.Err() != nil {
+			return nil, errors.New("sftp: client closed while connecting")
+		}
 		return nil, fmt.Errorf("sftp: sftp connect: %w", err)
 	}
 
@@ -267,7 +279,8 @@ func (c *client) clearConnectionOnError(err error) error {
 		errors.Is(err, sftp.ErrSSHFxConnectionLost):
 		// Teardown the existing connections
 		c.stateMu.Lock()
-		if c.generation != c.opGen {
+		gen := c.opGen
+		if c.generation != gen {
 			// Close ran during this call, so do not connect again.
 			c.stateMu.Unlock()
 			return err
@@ -275,8 +288,9 @@ func (c *client) clearConnectionOnError(err error) error {
 		c.teardownLocked()
 		c.stateMu.Unlock()
 
-		// Reconnect if needed and replace the initial error
-		_, err = c.connection()
+		// Reconnect if needed and replace the initial error. The reconnect fails
+		// when Close runs after the check above.
+		_, err = c.sessionAt(&gen)
 	}
 	return err
 }
@@ -331,7 +345,10 @@ func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh
 	for i := 0; i < 3; i++ {
 		if i > 0 {
 			sftpConnectionRetries.With("hostname", cfg.Hostname).Add(1)
-			time.Sleep(250 * time.Millisecond)
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-ctx.Done():
+			}
 		}
 		client, err = dialSSH(ctx, cfg.Hostname, conf) // retry connection
 		if client != nil || errors.Is(err, ErrHostKeyMismatch) || ctx.Err() != nil {

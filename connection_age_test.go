@@ -644,3 +644,19 @@ func TestClearConnectionOnError_NoReconnectAfterClose(t *testing.T) {
 	require.NoError(t, c.Ping())
 	require.Equal(t, 2, srv.Accepted())
 }
+
+func TestSessionAt_StaleGeneration(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, _ := newAgeClient(t, srv, time.Hour, true)
+
+	c.stateMu.Lock()
+	gen := c.generation
+	c.stateMu.Unlock()
+
+	require.NoError(t, c.Close()) // Close ran after the call got its connection
+
+	_, err := c.sessionAt(&gen)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "client closed")
+	require.Equal(t, 1, srv.Accepted(), "no new connection after Close")
+}
