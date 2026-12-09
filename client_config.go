@@ -30,7 +30,9 @@ type ClientConfig struct {
 	// progress is not interrupted. Open copies the file after it releases the client
 	// lock; that copy is still the Open call, so the connection stays open until the
 	// copy finishes. On a server that allows only one session for each user, that
-	// copy can cause the next connection to fail until it finishes.
+	// copy can cause the next connection to fail until it finishes. Overlapping Open
+	// copies that last longer than MaxConnectionAge can keep more than one old
+	// connection until those copies finish.
 	// A file from Reader that is open when the age passes
 	// keeps its old connection until the file closes, until the first client call after
 	// one more MaxConnectionAge, or until Client.Close, whichever occurs first.
@@ -76,12 +78,18 @@ func (cfg ClientConfig) maxConnectionAge() time.Duration {
 }
 
 // HostKeys returns the list of configured public keys to use for host key verification.
+// It does not write into the caller's HostPublicKeys slice.
 func (cfg ClientConfig) HostKeys() []string {
+	n := len(cfg.HostPublicKeys)
 	if cfg.HostPublicKey != "" {
-		cfg.HostPublicKeys = append(cfg.HostPublicKeys, cfg.HostPublicKey)
+		n++
 	}
-
-	return dedupe(cfg.HostPublicKeys)
+	keys := make([]string, 0, n)
+	keys = append(keys, cfg.HostPublicKeys...)
+	if cfg.HostPublicKey != "" {
+		keys = append(keys, cfg.HostPublicKey)
+	}
+	return dedupe(keys)
 }
 
 func dedupe[T comparable](vals []T) []T {

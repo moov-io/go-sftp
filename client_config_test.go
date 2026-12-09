@@ -1,6 +1,8 @@
 package go_sftp_test
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	sftp "github.com/moov-io/go-sftp"
@@ -55,4 +57,31 @@ func TestClientConfig_HostKeys(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestClientConfig_HostKeysDoesNotMutateSharedSlice(t *testing.T) {
+	shared := make([]string, 1, 4)
+	shared[0] = "key-a"
+	cfg1 := sftp.ClientConfig{HostPublicKeys: shared, HostPublicKey: "legacy-1"}
+	cfg2 := sftp.ClientConfig{HostPublicKeys: shared, HostPublicKey: "legacy-2"}
+
+	require.Equal(t, []string{"key-a", "legacy-1"}, cfg1.HostKeys())
+	require.Equal(t, []string{"key-a", "legacy-2"}, cfg2.HostKeys())
+	require.Equal(t, []string{"key-a"}, shared[:len(shared)])
+}
+
+func TestClientConfig_HostKeysConcurrent(t *testing.T) {
+	shared := make([]string, 1, 8)
+	shared[0] = "base"
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			cfg := sftp.ClientConfig{HostPublicKeys: shared, HostPublicKey: fmt.Sprintf("k%d", i)}
+			_ = cfg.HostKeys()
+		}(i)
+	}
+	wg.Wait()
+	require.Equal(t, []string{"base"}, shared[:len(shared)])
 }

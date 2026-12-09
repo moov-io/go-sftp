@@ -10,6 +10,7 @@ IMPROVEMENTS
 - fix: `ListFiles` uses the new connection when the connection is lost during `Getwd`.
 - fix: `Timeout` now also limits the SSH handshake and SFTP setup after the handshake. Before this change, it limited only the TCP connection.
 - fix: `Open` is not interrupted when `MaxConnectionAge` passes during the copy. A file from `Reader` still closes after one more `MaxConnectionAge`.
+- fix: `HostKeys` copies the pin list before it appends `HostPublicKey`, so two clients that share a `HostPublicKeys` slice do not race when they connect again.
 - fix: do not wait 250ms after a successful SSH connection. The client waits only before it tries again.
 
 BREAKING CHANGES
