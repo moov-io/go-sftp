@@ -29,6 +29,29 @@ type Server struct {
 	Addr          string
 	HostPublicKey string
 	Root          string
+
+	signer   atomic.Pointer[ssh.Signer]
+	accepted atomic.Int64
+}
+
+// SetHostKey changes the host key for new connections. Connections that are
+// open keep the old key, as a real SSH server does after a key change.
+// It also updates HostPublicKey.
+func (s *Server) SetHostKey(signer ssh.Signer) {
+	s.signer.Store(&signer)
+	s.HostPublicKey = string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
+}
+
+// Accepted returns the number of TCP connections that the server accepted and served.
+func (s *Server) Accepted() int {
+	return int(s.accepted.Load())
+}
+
+func (s *Server) hostSigner() ssh.Signer {
+	if p := s.signer.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 type serveOpts struct {
@@ -119,24 +142,27 @@ func serve(t testing.TB, opts serveOpts) *Server {
 		}
 	}
 
-	config := &ssh.ServerConfig{
-		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			if c.User() == Username && string(pass) == Password {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("rejected")
-		},
-	}
-	if opts.clientPub != nil {
-		want := opts.clientPub.Marshal()
-		config.PublicKeyCallback = func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			if c.User() == Username && bytes.Equal(key.Marshal(), want) {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("unknown public key")
+	newConfig := func(hostKey ssh.Signer) *ssh.ServerConfig {
+		config := &ssh.ServerConfig{
+			PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+				if c.User() == Username && string(pass) == Password {
+					return nil, nil
+				}
+				return nil, fmt.Errorf("rejected")
+			},
 		}
+		if opts.clientPub != nil {
+			want := opts.clientPub.Marshal()
+			config.PublicKeyCallback = func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+				if c.User() == Username && bytes.Equal(key.Marshal(), want) {
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unknown public key")
+			}
+		}
+		config.AddHostKey(hostKey)
+		return config
 	}
-	config.AddHostKey(signer)
 
 	ln := opts.listener
 	if ln == nil {
@@ -153,9 +179,9 @@ func serve(t testing.TB, opts serveOpts) *Server {
 	done := make(chan struct{})
 
 	srv := &Server{
-		Addr:          ln.Addr().String(),
-		HostPublicKey: string(ssh.MarshalAuthorizedKey(signer.PublicKey())),
+		Addr: ln.Addr().String(),
 	}
+	srv.SetHostKey(signer)
 
 	t.Cleanup(func() {
 		mu.Lock()
@@ -189,7 +215,8 @@ func serve(t testing.TB, opts serveOpts) *Server {
 			}
 			conns = append(conns, conn)
 			mu.Unlock()
-			go handleSSH(conn, config, opts.handlers, opts.workDir)
+			srv.accepted.Add(1)
+			go handleSSH(conn, newConfig(srv.hostSigner()), opts.handlers, opts.workDir)
 		}
 	}()
 

@@ -1,0 +1,143 @@
+// Copyright 2026 The Moov Authors
+// Use of this source code is governed by an Apache License
+// license that can be found in the LICENSE file.
+
+package go_sftp
+
+import (
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+)
+
+// session is one SSH connection and the SFTP client that runs on it.
+type session struct {
+	conn        *ssh.Client
+	client      *sftp.Client
+	connectedAt time.Time
+
+	// readers and retiredAt are guarded by client.stateMu.
+	readers   int       // files from Reader that are not closed
+	retiredAt time.Time // zero while the session is the current session
+
+	closeOnce sync.Once
+}
+
+// close closes the SSH connection and then the SFTP client, so that the SFTP client
+// does not wait for a server that is not responding. It is safe to call more than once.
+func (s *session) close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		if s.conn != nil {
+			s.conn.Close()
+		}
+		if s.client != nil {
+			s.client.Close()
+		}
+	})
+}
+
+func (c *client) timeNow() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// teardownLocked closes the current session immediately. The caller must hold c.stateMu.
+func (c *client) teardownLocked() {
+	if c.current != nil {
+		c.current.close()
+		c.current = nil
+	}
+}
+
+// retireLocked removes the current session. If no Reader files are open on it,
+// it is closed now. If not, it is closed when its last Reader file closes, or
+// after one more MaxConnectionAge. The caller must hold c.stateMu.
+func (c *client) retireLocked(now time.Time) {
+	s := c.current
+	if s == nil {
+		return
+	}
+	c.current = nil
+	if s.readers <= 0 {
+		s.close()
+		return
+	}
+	s.retiredAt = now
+	c.retired = append(c.retired, s)
+}
+
+// closeExpiredRetiredLocked closes the retired sessions that were retired more than
+// one MaxConnectionAge ago, also if Reader files are open on them. The caller must hold c.stateMu.
+func (c *client) closeExpiredRetiredLocked(now time.Time, age time.Duration) {
+	if len(c.retired) == 0 {
+		return
+	}
+	c.retired = slices.DeleteFunc(c.retired, func(s *session) bool {
+		if age <= 0 || now.Sub(s.retiredAt) >= age {
+			s.close()
+			return true
+		}
+		return false
+	})
+}
+
+// closeAllLocked closes the current session and all retired sessions. The caller must hold c.stateMu.
+func (c *client) closeAllLocked() {
+	c.teardownLocked()
+	for _, s := range c.retired {
+		s.close()
+	}
+	c.retired = nil
+}
+
+// addReader records a Reader file that is open on s.
+func (c *client) addReader(s *session) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	s.readers++
+}
+
+// releaseReader records that a Reader file on s closed. When s is retired and
+// has no more open Reader files, it is closed.
+func (c *client) releaseReader(s *session) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+
+	s.readers--
+	if s.readers > 0 || s == c.current {
+		return
+	}
+	s.close()
+	c.retired = slices.DeleteFunc(c.retired, func(r *session) bool { return r == s })
+}
+
+// readerFile is the File.Contents of a file from Reader. It records the open
+// file on its session, so that a reconnect does not close the session while the
+// file is open. Embedding *sftp.File keeps its methods, for example WriteTo and ReadAt.
+type readerFile struct {
+	*sftp.File
+
+	c *client
+	s *session
+
+	once sync.Once
+	err  error
+}
+
+// Close closes the remote file. It is safe to call more than once.
+// It does not lock c.mu, so it can be called from a Walk callback.
+func (f *readerFile) Close() error {
+	f.once.Do(func() {
+		f.err = f.File.Close()
+		f.c.releaseReader(f.s)
+	})
+	return f.err
+}

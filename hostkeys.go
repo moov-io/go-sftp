@@ -10,6 +10,9 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// ErrHostKeyMismatch is the error when the host key of the server is not one of the configured host keys.
+var ErrHostKeyMismatch = errors.New("sftp: no matching host keys")
+
 type MultiKeyCallback struct {
 	hostKeys []ssh.PublicKey
 }
@@ -33,5 +36,5 @@ func (m *MultiKeyCallback) check(_ string, _ net.Addr, key ssh.PublicKey) error 
 			return nil
 		}
 	}
-	return errors.New("sftp: no matching host keys")
+	return ErrHostKeyMismatch
 }

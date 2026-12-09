@@ -1,0 +1,532 @@
+// Copyright 2026 The Moov Authors
+// Use of this source code is governed by an Apache License
+// license that can be found in the LICENSE file.
+
+package go_sftp
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"io"
+	"io/fs"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moov-io/base/log"
+	"github.com/moov-io/go-sftp/internal/sftptest"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
+)
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (f *fakeClock) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.now
+}
+
+func (f *fakeClock) Advance(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.now = f.now.Add(d)
+}
+
+func newTestSigner(t *testing.T) ssh.Signer {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(priv)
+	require.NoError(t, err)
+	return signer
+}
+
+// newAgeClient connects to srv with MaxConnectionAge set to age and a fake clock.
+func newAgeClient(t *testing.T, srv *sftptest.Server, age time.Duration, pinned bool) (*client, *fakeClock) {
+	t.Helper()
+
+	cfg := &ClientConfig{
+		Hostname:         srv.Addr,
+		Username:         sftptest.Username,
+		Password:         sftptest.Password,
+		Timeout:          5 * time.Second,
+		MaxConnections:   1,
+		MaxConnectionAge: age,
+	}
+	if pinned {
+		cfg.HostPublicKeys = []string{srv.HostPublicKey}
+	}
+
+	cl, err := NewClient(log.NewTestLogger(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cl.Close()) })
+
+	c, ok := cl.(*client)
+	require.True(t, ok)
+
+	clock := &fakeClock{now: time.Now()}
+	c.now = clock.Now
+	c.stateMu.Lock()
+	require.NotNil(t, c.current)
+	c.current.connectedAt = clock.Now()
+	c.stateMu.Unlock()
+
+	return c, clock
+}
+
+func currentSession(t *testing.T, c *client) *session {
+	t.Helper()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.current
+}
+
+func retiredCount(c *client) int {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return len(c.retired)
+}
+
+func requireSSHClosed(t *testing.T, s *session) {
+	t.Helper()
+	require.NotNil(t, s)
+	done := make(chan struct{})
+	go func() {
+		s.conn.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SSH connection is still open")
+	}
+}
+
+func requireSSHOpen(t *testing.T, s *session) {
+	t.Helper()
+	require.NotNil(t, s)
+	_, _, err := s.conn.SendRequest("keepalive@openssh.com", true, nil)
+	require.NoError(t, err)
+}
+
+func uploadTestFile(t *testing.T, c *client, path, body string) {
+	t.Helper()
+	require.NoError(t, c.UploadFile(path, io.NopCloser(strings.NewReader(body))))
+}
+
+func TestMaxConnectionAge_Config(t *testing.T) {
+	require.Equal(t, DefaultMaxConnectionAge, ClientConfig{}.maxConnectionAge())
+	require.Equal(t, time.Hour, DefaultMaxConnectionAge)
+	require.Equal(t, time.Duration(0), ClientConfig{MaxConnectionAge: -1}.maxConnectionAge())
+	require.Equal(t, time.Minute, ClientConfig{MaxConnectionAge: time.Minute}.maxConnectionAge())
+}
+
+func TestMaxConnectionAge_Disabled(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, -1, true)
+
+	// The server key changes, but the open connection is not checked again.
+	srv.SetHostKey(newTestSigner(t))
+	clock.Advance(24 * time.Hour)
+
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, srv.Accepted())
+}
+
+func TestMaxConnectionAge_WithinAge(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+
+	clock.Advance(30 * time.Minute)
+	require.NoError(t, c.Ping())
+	_, err := c.ListFiles("/")
+	require.NoError(t, err)
+	require.Equal(t, 1, srv.Accepted())
+}
+
+func TestMaxConnectionAge_DefaultReconnects(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, 0, true)
+
+	clock.Advance(59 * time.Minute)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, srv.Accepted())
+
+	clock.Advance(time.Minute)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 2, srv.Accepted())
+}
+
+func TestMaxConnectionAge_SameKeyReconnects(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	first := currentSession(t, c)
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 2, srv.Accepted())
+	require.NotSame(t, first, currentSession(t, c))
+	requireSSHClosed(t, first)
+	require.Zero(t, retiredCount(c))
+
+	// The new connection gets a new age.
+	clock.Advance(30 * time.Minute)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 2, srv.Accepted())
+}
+
+func TestMaxConnectionAge_ChangedKey(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	originalKey := newTestSigner(t)
+	srv.SetHostKey(originalKey)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+
+	srv.SetHostKey(newTestSigner(t))
+
+	// Within the age the old connection is used.
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, srv.Accepted())
+
+	clock.Advance(time.Hour)
+	err := c.Ping()
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrHostKeyMismatch)
+	require.Contains(t, err.Error(), "no matching host keys")
+	require.Equal(t, 2, srv.Accepted(), "a host key mismatch must not try again")
+	require.Nil(t, currentSession(t, c))
+
+	// The client does not go back to the old connection.
+	err = c.Ping()
+	require.ErrorIs(t, err, ErrHostKeyMismatch)
+	_, err = c.ListFiles("/")
+	require.ErrorIs(t, err, ErrHostKeyMismatch)
+
+	// When the server uses the pinned key again, the client connects.
+	srv.SetHostKey(originalKey)
+	require.NoError(t, c.Ping())
+}
+
+func TestMaxConnectionAge_Unpinned(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, false)
+
+	srv.SetHostKey(newTestSigner(t))
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 2, srv.Accepted())
+}
+
+func TestConnection_GetwdFailureClosesSSH(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, _ := newAgeClient(t, srv, time.Hour, true)
+	first := currentSession(t, c)
+
+	// Close only the SFTP client, so that Getwd fails.
+	require.NoError(t, first.client.Close())
+
+	require.NoError(t, c.Ping())
+	require.NotSame(t, first, currentSession(t, c))
+	requireSSHClosed(t, first)
+}
+
+func TestMaxConnectionAge_ReaderKeepsOldConnection(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+
+	body := strings.Repeat("0123456789", 10000)
+	uploadTestFile(t, c, "/one.txt", body)
+	first := currentSession(t, c)
+
+	r, err := c.Reader("/one.txt")
+	require.NoError(t, err)
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 2, srv.Accepted())
+	require.Equal(t, 1, retiredCount(c))
+	requireSSHOpen(t, first)
+
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, body, string(got))
+
+	require.NoError(t, r.Close())
+	require.Zero(t, retiredCount(c))
+	requireSSHClosed(t, first)
+
+	// A second Close is safe and does not change the count again.
+	require.NoError(t, r.Close())
+	require.NoError(t, r.Contents.Close())
+	require.Zero(t, retiredCount(c))
+
+	// The current connection works.
+	require.NoError(t, c.Ping())
+}
+
+func TestMaxConnectionAge_ReaderOnCurrentConnection(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, _ := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "one")
+	first := currentSession(t, c)
+
+	r, err := c.Reader("/one.txt")
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	// Closing a Reader file does not close the current connection.
+	require.Same(t, first, currentSession(t, c))
+	requireSSHOpen(t, first)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, srv.Accepted())
+}
+
+func TestMaxConnectionAge_UnclosedReaderClosedAfterNextAge(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "one")
+	first := currentSession(t, c)
+
+	r, err := c.Reader("/one.txt")
+	require.NoError(t, err)
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, retiredCount(c))
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Zero(t, retiredCount(c))
+	requireSSHClosed(t, first)
+
+	_, err = io.ReadAll(r)
+	require.Error(t, err)
+	_ = r.Close()
+}
+
+func TestMaxConnectionAge_RetiredClosedAfterFailedReconnect(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "one")
+	first := currentSession(t, c)
+
+	r, err := c.Reader("/one.txt")
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+
+	srv.SetHostKey(newTestSigner(t))
+	clock.Advance(time.Hour)
+	require.ErrorIs(t, c.Ping(), ErrHostKeyMismatch)
+	require.Equal(t, 1, retiredCount(c))
+
+	// There is no current connection, but the retired one still closes on time.
+	clock.Advance(time.Hour)
+	require.ErrorIs(t, c.Ping(), ErrHostKeyMismatch)
+	require.Zero(t, retiredCount(c))
+	requireSSHClosed(t, first)
+}
+
+func TestMaxConnectionAge_CloseClosesRetired(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "one")
+	first := currentSession(t, c)
+
+	r, err := c.Reader("/one.txt")
+	require.NoError(t, err)
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	second := currentSession(t, c)
+	require.Equal(t, 1, retiredCount(c))
+
+	require.NoError(t, c.Close())
+	require.Zero(t, retiredCount(c))
+	require.Nil(t, currentSession(t, c))
+	requireSSHClosed(t, first)
+	requireSSHClosed(t, second)
+
+	// Closing the Reader file after Close is safe.
+	_ = r.Close()
+	require.Zero(t, retiredCount(c))
+
+	// The client connects again after Close.
+	require.NoError(t, c.Ping())
+}
+
+func TestClose_Concurrent(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, _ := newAgeClient(t, srv, time.Nanosecond, true)
+	c.now = nil // use the real clock, so that each call connects again
+
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				_ = c.Ping()
+				_, _ = c.ListFiles("/")
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 10; j++ {
+			_ = c.Close()
+		}
+	}()
+	wg.Wait()
+
+	require.NoError(t, c.Close())
+	require.Zero(t, retiredCount(c))
+	require.Nil(t, currentSession(t, c))
+	require.NoError(t, c.Ping())
+}
+
+func TestErrHostKeyMismatch(t *testing.T) {
+	cb, err := NewMultiKeyCallback([]string{string(ssh.MarshalAuthorizedKey(newTestSigner(t).PublicKey()))})
+	require.NoError(t, err)
+	err = cb("", nil, newTestSigner(t).PublicKey())
+	require.True(t, errors.Is(err, ErrHostKeyMismatch))
+}
+
+// freezeProxy forwards TCP to target until freeze is called. After that it
+// reads and drops the bytes, so the server seems to not respond.
+type freezeProxy struct {
+	addr   string
+	frozen atomic.Bool
+}
+
+func newFreezeProxy(t *testing.T, target string) *freezeProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	p := &freezeProxy{addr: ln.Addr().String()}
+	t.Cleanup(func() { ln.Close() })
+
+	go func() {
+		for {
+			in, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", target)
+			if err != nil {
+				in.Close()
+				continue
+			}
+			t.Cleanup(func() { in.Close(); out.Close() })
+			go func() { // server to client
+				buf := make([]byte, 32*1024)
+				for {
+					n, err := out.Read(buf)
+					if n > 0 && !p.frozen.Load() {
+						in.Write(buf[:n])
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			go func() { // client to server
+				buf := make([]byte, 32*1024)
+				for {
+					n, err := in.Read(buf)
+					if n > 0 && !p.frozen.Load() {
+						out.Write(buf[:n])
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return p
+}
+
+func TestClose_StopsCallWaitingOnUnresponsiveServer(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	proxy := newFreezeProxy(t, srv.Addr)
+
+	cl, err := NewClient(log.NewTestLogger(), &ClientConfig{
+		Hostname:       proxy.addr,
+		Username:       sftptest.Username,
+		Password:       sftptest.Password,
+		Timeout:        5 * time.Second,
+		MaxConnections: 1,
+		HostPublicKeys: []string{srv.HostPublicKey},
+	})
+	require.NoError(t, err)
+
+	proxy.frozen.Store(true)
+
+	done := make(chan error, 1)
+	go func() { done <- cl.Ping() }() // blocks in the connection check
+
+	time.Sleep(200 * time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- cl.Close() }()
+
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited for a call that does not get a response")
+	}
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("call is still blocked after Close")
+	}
+}
+
+var errStopWalk = errors.New("stop the walk")
+
+func TestClose_InsideWalkCallback(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "one")
+	uploadTestFile(t, c, "/two.txt", "two")
+
+	// A Reader file from before the age passes is closed in a callback.
+	r, err := c.Reader("/one.txt")
+	require.NoError(t, err)
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping()) // retires the first connection
+	require.Equal(t, 1, retiredCount(c))
+
+	var called int
+	err = c.Walk("/", func(p string, d fs.DirEntry, err error) error {
+		called++
+		require.NoError(t, r.Close())
+		require.NoError(t, c.Close())
+		return errStopWalk
+	})
+	require.ErrorIs(t, err, errStopWalk)
+	require.Positive(t, called)
+	require.Zero(t, retiredCount(c))
+}
+
+func TestListFiles_AfterAgeReconnectKeepsWorking(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/outbox/one.txt", "one")
+
+	clock.Advance(time.Hour)
+	files, err := c.ListFiles("/outbox")
+	require.NoError(t, err)
+	require.Equal(t, []string{"/outbox/one.txt"}, files)
+	require.Equal(t, 2, srv.Accepted())
+}

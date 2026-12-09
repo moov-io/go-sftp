@@ -2,6 +2,10 @@ package go_sftp
 
 import "time"
 
+// DefaultMaxConnectionAge is the MaxConnectionAge that a client uses when
+// ClientConfig.MaxConnectionAge is zero.
+const DefaultMaxConnectionAge = time.Hour
+
 type ClientConfig struct {
 	Hostname string // remote address, including port (for example "sftp.example.com:22")
 	Username string // SFTP login name
@@ -10,6 +14,23 @@ type ClientConfig struct {
 	Timeout        time.Duration // TCP connect timeout (ssh.ClientConfig.Timeout); zero means no timeout
 	MaxConnections int           // must be >= 1; 0/negative errors from pkg/sftp after SSH connects
 	PacketSize     int           // maximum SFTP packet size in bytes; zero uses the library default
+
+	// MaxConnectionAge is the maximum time that the client uses one SSH connection.
+	// The SSH library checks the server host key only during the SSH handshake. Thus a
+	// client that keeps one connection open does not see a host key that changes
+	// on the server. When the connection is older than MaxConnectionAge, the next
+	// client call closes it and connects again. The new handshake checks the host key
+	// again, and a key that does not match causes ErrHostKeyMismatch.
+	//
+	// The age starts when the connection opens. It is not an idle timeout.
+	// The client checks the age only at the start of a call, so a call that is in
+	// progress is not interrupted. A file from Reader that is open when the age passes
+	// keeps its old connection until the file closes, until the first client call after
+	// one more MaxConnectionAge, or until Client.Close, whichever occurs first.
+	//
+	// Zero uses DefaultMaxConnectionAge (one hour). A negative value disables
+	// this check, and the client keeps one connection until it fails.
+	MaxConnectionAge time.Duration
 
 	// HostPublicKey configures an SSH public key to validate the remote server's host key.
 	// If provided, this key will be merged into HostPublicKeys.
@@ -31,6 +52,18 @@ type ClientConfig struct {
 	SkipChmodAfterUpload  bool // when true, does not chmod uploaded files to 0600
 	SkipDirectoryCreation bool // when true, does not create missing parent directories on upload
 	SkipSyncAfterUpload   bool // when true, does not fsync after writing an uploaded file
+}
+
+// maxConnectionAge returns the age limit to use. Zero means no limit.
+func (cfg ClientConfig) maxConnectionAge() time.Duration {
+	switch {
+	case cfg.MaxConnectionAge < 0:
+		return 0
+	case cfg.MaxConnectionAge == 0:
+		return DefaultMaxConnectionAge
+	default:
+		return cfg.MaxConnectionAge
+	}
 }
 
 // HostKeys returns the list of configured public keys to use for host key verification.
