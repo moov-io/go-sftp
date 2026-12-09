@@ -77,8 +77,11 @@ func (c *client) retireLocked(now time.Time) {
 }
 
 // closeExpiredRetiredLocked closes the retired sessions that were retired more than
-// one MaxConnectionAge ago. Sessions with an in-progress Open copy are skipped.
-// Caller-retained Reader files do not skip this close. The caller must hold c.stateMu.
+// one MaxConnectionAge ago. Sessions with an in-progress Open copy are skipped, so
+// a Reader file on that same session also stays until the copy finishes. After the
+// copy, a later call closes the session if the extra age has passed. Caller-retained
+// Reader files on a session with no Open copy do not skip this close. The caller
+// must hold c.stateMu.
 func (c *client) closeExpiredRetiredLocked(now time.Time, age time.Duration) {
 	if len(c.retired) == 0 {
 		return

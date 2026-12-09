@@ -29,9 +29,13 @@ type ClientConfig struct {
 	// The client checks the age only at the start of a call, so a call that is in
 	// progress is not interrupted. Open copies the file after it releases the client
 	// lock; that copy is still the Open call, so the connection stays open until the
-	// copy finishes. A file from Reader that is open when the age passes
+	// copy finishes. On a server that allows only one session for each user, that
+	// copy can cause the next connection to fail until it finishes.
+	// A file from Reader that is open when the age passes
 	// keeps its old connection until the file closes, until the first client call after
 	// one more MaxConnectionAge, or until Client.Close, whichever occurs first.
+	// If an Open copy still uses that connection at the later call, the connection
+	// stays open for the copy, so that Reader file also stays until the copy finishes.
 	//
 	// Zero uses DefaultMaxConnectionAge (one hour). A negative value disables
 	// this check, and the client keeps one connection until it fails.
