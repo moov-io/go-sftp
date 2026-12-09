@@ -402,15 +402,17 @@ func TestErrHostKeyMismatch(t *testing.T) {
 // freezeProxy forwards TCP to target until freeze is called. After that it
 // reads and drops the bytes, so the server seems to not respond.
 type freezeProxy struct {
-	addr   string
-	frozen atomic.Bool
+	addr    string
+	frozen  atomic.Bool
+	dropped chan struct{} // closed when the proxy first drops client bytes
+	once    sync.Once
 }
 
 func newFreezeProxy(t *testing.T, target string) *freezeProxy {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	p := &freezeProxy{addr: ln.Addr().String()}
+	p := &freezeProxy{addr: ln.Addr().String(), dropped: make(chan struct{})}
 	t.Cleanup(func() { ln.Close() })
 
 	go func() {
@@ -441,8 +443,12 @@ func newFreezeProxy(t *testing.T, target string) *freezeProxy {
 				buf := make([]byte, 32*1024)
 				for {
 					n, err := in.Read(buf)
-					if n > 0 && !p.frozen.Load() {
-						out.Write(buf[:n])
+					if n > 0 {
+						if p.frozen.Load() {
+							p.once.Do(func() { close(p.dropped) })
+						} else {
+							out.Write(buf[:n])
+						}
 					}
 					if err != nil {
 						return
@@ -473,7 +479,11 @@ func TestClose_StopsCallWaitingOnUnresponsiveServer(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- cl.Ping() }() // blocks in the connection check
 
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-proxy.dropped: // the check wrote a request that the proxy dropped
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection check did not send a request")
+	}
 
 	closed := make(chan error, 1)
 	go func() { closed <- cl.Close() }()
@@ -529,4 +539,24 @@ func TestListFiles_AfterAgeReconnectKeepsWorking(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"/outbox/one.txt"}, files)
 	require.Equal(t, 2, srv.Accepted())
+}
+
+func TestTimeout_LimitsSSHHandshake(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	proxy := newFreezeProxy(t, srv.Addr)
+	proxy.frozen.Store(true) // accepts TCP, never answers the handshake
+
+	start := time.Now()
+	cl, err := NewClient(log.NewTestLogger(), &ClientConfig{
+		Hostname:       proxy.addr,
+		Username:       sftptest.Username,
+		Password:       sftptest.Password,
+		Timeout:        300 * time.Millisecond,
+		MaxConnections: 1,
+		HostPublicKeys: []string{srv.HostPublicKey},
+	})
+	require.Error(t, err)
+	require.NotNil(t, cl)
+	require.Less(t, time.Since(start), 10*time.Second)
+	require.NoError(t, cl.Close())
 }

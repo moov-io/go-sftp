@@ -36,7 +36,7 @@ type Server struct {
 
 // SetHostKey changes the host key for new connections. Connections that are
 // open keep the old key, as a real SSH server does after a key change.
-// It also updates HostPublicKey.
+// It also updates HostPublicKey, so do not call it while another goroutine reads HostPublicKey.
 func (s *Server) SetHostKey(signer ssh.Signer) {
 	s.signer.Store(&signer)
 	s.HostPublicKey = string(ssh.MarshalAuthorizedKey(signer.PublicKey()))

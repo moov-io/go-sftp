@@ -5,9 +5,10 @@ IMPROVEMENTS
 - feat: add `ClientConfig.MaxConnectionAge` (default one hour). When a connection is older than this age, the next call opens a new connection, so that the server host key is checked again. Before this change, a client that kept one connection open did not see a host key that changed on the server. A negative value keeps the old behavior. (moov-io/achgateway#199)
 - feat: export `ErrHostKeyMismatch`. The connection does not try again when the host key does not match.
 - fix: close the SSH connection when the SFTP connection check fails before the client connects again. Before this change, the old SSH connection stayed open.
-- fix: `Close` now locks the connection state and clears it, and also closes old connections that open `Reader` files use. `Close` does not wait for a call that waits on a server that does not respond. That call fails with an error.
+- fix: `Close` now locks the connection state and clears it, and also closes old connections that open `Reader` files use. `Close` does not wait for a call that holds the client lock. A call that checks or opens the connection fails with an error.
 - fix: `Ping` and `Reader` use the new connection when the connection is lost and the client connects again.
 - fix: `ListFiles` uses the new connection when the connection is lost during `Getwd`.
+- fix: `Timeout` now also limits the SSH handshake. Before this change, it limited only the TCP connection.
 - fix: do not wait 250ms after a successful SSH connection. The client waits only before it tries again.
 
 BREAKING CHANGES

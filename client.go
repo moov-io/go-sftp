@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	posixpath "path"
 	"strings"
@@ -295,7 +296,7 @@ func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteClos
 			sftpConnectionRetries.With("hostname", cfg.Hostname).Add(1)
 			time.Sleep(250 * time.Millisecond)
 		}
-		client, err = ssh.Dial("tcp", cfg.Hostname, conf) // retry connection
+		client, err = dialSSH(cfg.Hostname, conf) // retry connection
 		if client != nil || errors.Is(err, ErrHostKeyMismatch) {
 			break // a new try cannot fix a host key that does not match
 		}
@@ -336,6 +337,34 @@ func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteClos
 	}
 
 	return client, pw, pr, nil
+}
+
+// dialSSH is like ssh.Dial, but when conf.Timeout is set it also applies that
+// time to the SSH handshake. ssh.Dial uses Timeout only for the TCP connection,
+// so a server that accepts the connection and does not answer would block forever.
+func dialSSH(addr string, conf *ssh.ClientConfig) (*ssh.Client, error) {
+	if conf.Timeout <= 0 {
+		return ssh.Dial("tcp", addr, conf)
+	}
+
+	conn, err := net.DialTimeout("tcp", addr, conf.Timeout)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(conf.Timeout)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, conf)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		sshConn.Close()
+		return nil, err
+	}
+	return ssh.NewClient(sshConn, chans, reqs), nil
 }
 
 func readSigner(raw, passphrase string) (ssh.Signer, error) {
