@@ -135,7 +135,7 @@ The deprecated `HostPublicKey` field is still honored and merged into `HostPubli
 The SSH library checks the host key in the first key exchange of a connection, and again in a later key exchange (rekey) only if the server presents a different host key. A server that changes its host key can keep the old key on a connection that is open, so a client that keeps one connection open can keep using the old key. Thus the client uses one connection for at most `MaxConnectionAge` (default one hour). After that time, the next call opens a new connection and checks the host key again. If the key does not match, the call returns an error that matches `gosftp.ErrHostKeyMismatch` with `errors.Is`. The client does not go back to the old connection.
 
 - The age starts when the connection opens. It is not an idle timeout.
-- A call that is in progress is not interrupted.
+- A call that is in progress is not interrupted. That includes `Open` while it copies the file.
 - A file from `Reader` that is open when the age passes keeps its old connection until the file closes. If the file is still open, the client closes that connection at the first call after one more `MaxConnectionAge`, or at `Close`. There is no background timer. Close `Reader` files when you are done with them. Some servers allow only one session for each user, and a file that you keep open can cause the next connection to fail.
 - Set `MaxConnectionAge` to a negative value to keep one connection until it fails, which is the behavior before v0.17.0.
 

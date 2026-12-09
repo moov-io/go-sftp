@@ -11,7 +11,7 @@ type ClientConfig struct {
 	Username string // SFTP login name
 	Password string // used for password authentication; may be empty when using ClientPrivateKey
 
-	Timeout        time.Duration // TCP connect and SSH handshake timeout (ssh.ClientConfig.Timeout); zero means no timeout
+	Timeout        time.Duration // TCP connect, SSH handshake, and SFTP setup timeout; zero means no timeout
 	MaxConnections int           // must be >= 1; 0/negative errors from pkg/sftp after SSH connects
 	PacketSize     int           // maximum SFTP packet size in bytes; zero uses the library default
 
@@ -27,7 +27,9 @@ type ClientConfig struct {
 	//
 	// The age starts when the connection opens. It is not an idle timeout.
 	// The client checks the age only at the start of a call, so a call that is in
-	// progress is not interrupted. A file from Reader that is open when the age passes
+	// progress is not interrupted. Open copies the file after it releases the client
+	// lock; that copy is still the Open call, so the connection stays open until the
+	// copy finishes. A file from Reader that is open when the age passes
 	// keeps its old connection until the file closes, until the first client call after
 	// one more MaxConnectionAge, or until Client.Close, whichever occurs first.
 	//

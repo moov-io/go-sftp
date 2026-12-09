@@ -8,7 +8,8 @@ IMPROVEMENTS
 - fix: `Close` now locks the connection state and clears it, and also closes old connections that open `Reader` files use. `Close` does not wait for a call that holds the client lock. It stops a connection attempt that is in progress, and a call that was using the connection fails with an error and does not connect again.
 - fix: `Ping` and `Reader` use the new connection when the connection is lost and the client connects again.
 - fix: `ListFiles` uses the new connection when the connection is lost during `Getwd`.
-- fix: `Timeout` now also limits the SSH handshake. Before this change, it limited only the TCP connection.
+- fix: `Timeout` now also limits the SSH handshake and SFTP setup after the handshake. Before this change, it limited only the TCP connection.
+- fix: `Open` is not interrupted when `MaxConnectionAge` passes during the copy. A file from `Reader` still closes after one more `MaxConnectionAge`.
 - fix: do not wait 250ms after a successful SSH connection. The client waits only before it tries again.
 
 BREAKING CHANGES

@@ -61,6 +61,7 @@ type serveOpts struct {
 	ready     *atomic.Bool
 	signer    ssh.Signer
 	listener  net.Listener
+	noSFTP    bool
 }
 
 // Start serves the OS directory at root as a chrooted SFTP filesystem.
@@ -93,6 +94,19 @@ func Start(t testing.TB, root string) *Server {
 func StartInMemory(t testing.TB) *Server {
 	t.Helper()
 	return serve(t, serveOpts{handlers: sftp.InMemHandler()})
+}
+
+// StartHandlers serves custom SFTP request handlers.
+func StartHandlers(t testing.TB, handlers sftp.Handlers) *Server {
+	t.Helper()
+	return serve(t, serveOpts{handlers: handlers})
+}
+
+// StartNoSFTP completes the SSH handshake and then does not serve SFTP, so
+// client setup after the handshake waits until Timeout or Close.
+func StartNoSFTP(t testing.TB) *Server {
+	t.Helper()
+	return serve(t, serveOpts{noSFTP: true})
 }
 
 // StartWorkDir serves workDir with pkg/sftp.NewServer so Getwd is workDir,
@@ -216,14 +230,14 @@ func serve(t testing.TB, opts serveOpts) *Server {
 			conns = append(conns, conn)
 			mu.Unlock()
 			srv.accepted.Add(1)
-			go handleSSH(conn, newConfig(srv.hostSigner()), opts.handlers, opts.workDir)
+			go handleSSH(conn, newConfig(srv.hostSigner()), opts)
 		}
 	}()
 
 	return srv
 }
 
-func handleSSH(nConn net.Conn, config *ssh.ServerConfig, handlers sftp.Handlers, workDir string) {
+func handleSSH(nConn net.Conn, config *ssh.ServerConfig, opts serveOpts) {
 	defer nConn.Close()
 
 	sconn, chans, reqs, err := ssh.NewServerConn(nConn, config)
@@ -234,6 +248,11 @@ func handleSSH(nConn net.Conn, config *ssh.ServerConfig, handlers sftp.Handlers,
 
 	go ssh.DiscardRequests(reqs)
 
+	if opts.noSFTP {
+		_ = sconn.Wait()
+		return
+	}
+
 	for newChannel := range chans {
 		if newChannel.ChannelType() != "session" {
 			_ = newChannel.Reject(ssh.UnknownChannelType, "unknown channel type")
@@ -243,7 +262,7 @@ func handleSSH(nConn net.Conn, config *ssh.ServerConfig, handlers sftp.Handlers,
 		if err != nil {
 			return
 		}
-		go serveSFTP(channel, requests, handlers, workDir)
+		go serveSFTP(channel, requests, opts.handlers, opts.workDir)
 	}
 }
 

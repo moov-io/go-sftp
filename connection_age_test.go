@@ -320,6 +320,84 @@ func TestMaxConnectionAge_UnclosedReaderClosedAfterNextAge(t *testing.T) {
 	_ = r.Close()
 }
 
+type stallGet struct {
+	inner   sftp.FileReader
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (s stallGet) Fileread(r *sftp.Request) (io.ReaderAt, error) {
+	ra, err := s.inner.Fileread(r)
+	if err != nil {
+		return nil, err
+	}
+	return &stallReaderAt{ReaderAt: ra, started: s.started, release: s.release}, nil
+}
+
+type stallReaderAt struct {
+	io.ReaderAt
+	started chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (s *stallReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	s.once.Do(func() { close(s.started) })
+	<-s.release
+	return s.ReaderAt.ReadAt(p, off)
+}
+
+func TestMaxConnectionAge_OpenCopySurvivesTwoAges(t *testing.T) {
+	inner := sftp.InMemHandler()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	handlers := inner
+	handlers.FileGet = stallGet{inner: inner.FileGet, started: started, release: release}
+
+	srv := sftptest.StartHandlers(t, handlers)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "hello")
+	first := currentSession(t, c)
+
+	type openResult struct {
+		f   *File
+		err error
+	}
+	done := make(chan openResult, 1)
+	go func() {
+		f, err := c.Open("/one.txt")
+		done <- openResult{f, err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Open did not start reading")
+	}
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, retiredCount(c))
+	requireSSHOpen(t, first)
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, retiredCount(c))
+	requireSSHOpen(t, first)
+
+	releaseOnce.Do(func() { close(release) })
+	res := <-done
+	require.NoError(t, res.err)
+	got, err := io.ReadAll(res.f)
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(got))
+
+	require.Zero(t, retiredCount(c))
+	requireSSHClosed(t, first)
+}
+
 func TestMaxConnectionAge_RetiredClosedAfterFailedReconnect(t *testing.T) {
 	srv := sftptest.StartInMemory(t)
 	c, clock := newAgeClient(t, srv, time.Hour, true)
@@ -548,6 +626,25 @@ func TestListFiles_AfterAgeReconnectKeepsWorking(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"/outbox/one.txt"}, files)
 	require.Equal(t, 2, srv.Accepted())
+}
+
+func TestTimeout_LimitsSFTPSetup(t *testing.T) {
+	srv := sftptest.StartNoSFTP(t)
+
+	start := time.Now()
+	cl, err := NewClient(log.NewTestLogger(), &ClientConfig{
+		Hostname:       srv.Addr,
+		Username:       sftptest.Username,
+		Password:       sftptest.Password,
+		Timeout:        300 * time.Millisecond,
+		MaxConnections: 1,
+		HostPublicKeys: []string{srv.HostPublicKey},
+	})
+	require.ErrorIs(t, err, errConnectTimeout)
+	require.NotNil(t, cl)
+	require.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond)
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.NoError(t, cl.Close())
 }
 
 func TestTimeout_LimitsSSHHandshake(t *testing.T) {

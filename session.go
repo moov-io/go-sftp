@@ -19,8 +19,9 @@ type session struct {
 	client      *sftp.Client
 	connectedAt time.Time
 
-	// readers and retiredAt are guarded by client.stateMu.
+	// readers, opens, and retiredAt are guarded by client.stateMu.
 	readers   int       // files from Reader that are not closed
+	opens     int       // in-progress Open copies
 	retiredAt time.Time // zero while the session is the current session
 
 	closeOnce sync.Once
@@ -57,16 +58,17 @@ func (c *client) teardownLocked() {
 	}
 }
 
-// retireLocked removes the current session. If no Reader files are open on it,
-// it is closed now. If not, it is closed when its last Reader file closes, or
-// after one more MaxConnectionAge. The caller must hold c.stateMu.
+// retireLocked removes the current session. If no Reader files are open on it
+// and no Open is copying, it is closed now. If not, it is closed when those
+// finish, or after one more MaxConnectionAge for Reader files. An Open copy
+// keeps the session until the copy finishes. The caller must hold c.stateMu.
 func (c *client) retireLocked(now time.Time) {
 	s := c.current
 	if s == nil {
 		return
 	}
 	c.current = nil
-	if s.readers <= 0 {
+	if s.readers <= 0 && s.opens <= 0 {
 		s.close()
 		return
 	}
@@ -75,12 +77,16 @@ func (c *client) retireLocked(now time.Time) {
 }
 
 // closeExpiredRetiredLocked closes the retired sessions that were retired more than
-// one MaxConnectionAge ago, also if Reader files are open on them. The caller must hold c.stateMu.
+// one MaxConnectionAge ago. Sessions with an in-progress Open copy are skipped.
+// Caller-retained Reader files do not skip this close. The caller must hold c.stateMu.
 func (c *client) closeExpiredRetiredLocked(now time.Time, age time.Duration) {
 	if len(c.retired) == 0 {
 		return
 	}
 	c.retired = slices.DeleteFunc(c.retired, func(s *session) bool {
+		if s.opens > 0 {
+			return false
+		}
 		if age <= 0 || now.Sub(s.retiredAt) >= age {
 			s.close()
 			return true
@@ -105,18 +111,41 @@ func (c *client) addReader(s *session) {
 	s.readers++
 }
 
+// addOpen records an in-progress Open copy on s.
+func (c *client) addOpen(s *session) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	s.opens++
+}
+
+// maybeCloseRetiredLocked closes s when it is retired and has no Reader files
+// and no Open copies. The caller must hold c.stateMu.
+func (c *client) maybeCloseRetiredLocked(s *session) {
+	if s.readers > 0 || s.opens > 0 || s == c.current {
+		return
+	}
+	s.close()
+	c.retired = slices.DeleteFunc(c.retired, func(r *session) bool { return r == s })
+}
+
 // releaseReader records that a Reader file on s closed. When s is retired and
-// has no more open Reader files, it is closed.
+// has no more open Reader files and no Open copies, it is closed.
 func (c *client) releaseReader(s *session) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 
 	s.readers--
-	if s.readers > 0 || s == c.current {
-		return
-	}
-	s.close()
-	c.retired = slices.DeleteFunc(c.retired, func(r *session) bool { return r == s })
+	c.maybeCloseRetiredLocked(s)
+}
+
+// releaseOpen records that an Open copy on s finished. When s is retired and
+// has no more open Reader files and no Open copies, it is closed.
+func (c *client) releaseOpen(s *session) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+
+	s.opens--
+	c.maybeCloseRetiredLocked(s)
 }
 
 // readerFile is the File.Contents of a file from Reader. It records the open
