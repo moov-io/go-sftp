@@ -19,6 +19,7 @@ package go_sftp
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -77,6 +78,8 @@ type client struct {
 	current    *session
 	retired    []*session
 	generation uint64 // incremented by Close
+	dialCancel func() // stops the connection attempt that is in progress, if any
+	opGen      uint64 // generation when the call in progress got its connection; guarded by mu
 
 	now func() time.Time // for tests; nil uses time.Now
 }
@@ -142,8 +145,9 @@ func (c *client) session() (*session, error) {
 	}
 
 	// Look at the current session with a short lock. The health check and the
-	// connection attempt below run without stateMu, so Close can stop a call
-	// that waits for an unresponsive server.
+	// connection attempt below run without stateMu. Close closes the current
+	// session and cancels a connection attempt, so it can stop a call that waits
+	// for an unresponsive server.
 	c.stateMu.Lock()
 	now := c.timeNow()
 	age := c.cfg.maxConnectionAge()
@@ -163,6 +167,12 @@ func (c *client) session() (*session, error) {
 	if s != nil {
 		// Verify the connection works and if not drop through and reconnect
 		if _, err := s.client.Getwd(); err == nil {
+			c.stateMu.Lock()
+			defer c.stateMu.Unlock()
+			if c.generation != gen || c.current != s {
+				return nil, errors.New("sftp: client closed")
+			}
+			c.opGen = gen
 			return s, nil
 		}
 		// Our connection is having issues, so close it and connect again
@@ -177,8 +187,27 @@ func (c *client) session() (*session, error) {
 		c.stateMu.Unlock()
 	}
 
-	conn, stdin, stdout, err := sftpConnect(c.logger, c.cfg)
+	// Close cancels ctx, which stops a connection attempt that waits for the server.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.stateMu.Lock()
+	if c.generation != gen {
+		c.stateMu.Unlock()
+		return nil, errors.New("sftp: client closed")
+	}
+	c.dialCancel = cancel
+	c.stateMu.Unlock()
+	defer func() {
+		c.stateMu.Lock()
+		c.dialCancel = nil
+		c.stateMu.Unlock()
+	}()
+
+	conn, stdin, stdout, err := sftpConnect(ctx, c.logger, c.cfg)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, errors.New("sftp: client closed while connecting")
+		}
 		return nil, fmt.Errorf("sftp: %w", err)
 	}
 
@@ -190,7 +219,9 @@ func (c *client) session() (*session, error) {
 		opts = append(opts, sftp.MaxPacket(c.cfg.PacketSize))
 	}
 
+	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
 	client, err := sftp.NewClientPipe(stdout, stdin, opts...)
+	stopClose()
 	if err != nil {
 		if conn != nil {
 			go conn.Close()
@@ -212,6 +243,7 @@ func (c *client) session() (*session, error) {
 		return nil, errors.New("sftp: client closed while connecting")
 	}
 	c.current = sess
+	c.opGen = gen
 	return sess, nil
 }
 
@@ -235,6 +267,11 @@ func (c *client) clearConnectionOnError(err error) error {
 		errors.Is(err, sftp.ErrSSHFxConnectionLost):
 		// Teardown the existing connections
 		c.stateMu.Lock()
+		if c.generation != c.opGen {
+			// Close ran during this call, so do not connect again.
+			c.stateMu.Unlock()
+			return err
+		}
 		c.teardownLocked()
 		c.stateMu.Unlock()
 
@@ -256,7 +293,7 @@ var (
 	}
 )
 
-func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteCloser, io.Reader, error) {
+func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteCloser, io.Reader, error) {
 	conf := &ssh.ClientConfig{
 		User:    cfg.Username,
 		Timeout: cfg.Timeout,
@@ -296,8 +333,8 @@ func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteClos
 			sftpConnectionRetries.With("hostname", cfg.Hostname).Add(1)
 			time.Sleep(250 * time.Millisecond)
 		}
-		client, err = dialSSH(cfg.Hostname, conf) // retry connection
-		if client != nil || errors.Is(err, ErrHostKeyMismatch) {
+		client, err = dialSSH(ctx, cfg.Hostname, conf) // retry connection
+		if client != nil || errors.Is(err, ErrHostKeyMismatch) || ctx.Err() != nil {
 			break // a new try cannot fix a host key that does not match
 		}
 	}
@@ -307,6 +344,10 @@ func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteClos
 		}
 		return nil, nil, nil, fmt.Errorf("sftpConnect: unable to establish ssh connection")
 	}
+
+	// Close the connection when ctx is canceled, so that the setup below does not wait for the server.
+	stopClose := context.AfterFunc(ctx, func() { client.Close() })
+	defer stopClose()
 
 	session, err := client.NewSession()
 	if err != nil {
@@ -339,30 +380,36 @@ func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteClos
 	return client, pw, pr, nil
 }
 
-// dialSSH is like ssh.Dial, but when conf.Timeout is set it also applies that
-// time to the SSH handshake. ssh.Dial uses Timeout only for the TCP connection,
-// so a server that accepts the connection and does not answer would block forever.
-func dialSSH(addr string, conf *ssh.ClientConfig) (*ssh.Client, error) {
-	if conf.Timeout <= 0 {
-		return ssh.Dial("tcp", addr, conf)
-	}
-
-	conn, err := net.DialTimeout("tcp", addr, conf.Timeout)
+// dialSSH is like ssh.Dial, but it stops when ctx is canceled and, when conf.Timeout
+// is set, it applies that time to the SSH handshake too. ssh.Dial uses Timeout only
+// for the TCP connection, so a server that accepts the connection and does not
+// answer would block the handshake.
+func dialSSH(ctx context.Context, addr string, conf *ssh.ClientConfig) (*ssh.Client, error) {
+	dialer := net.Dialer{Timeout: conf.Timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	if err := conn.SetDeadline(time.Now().Add(conf.Timeout)); err != nil {
-		conn.Close()
-		return nil, err
+	// Close the connection when ctx is canceled, which stops the handshake.
+	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stopClose()
+
+	if conf.Timeout > 0 {
+		if err := conn.SetDeadline(time.Now().Add(conf.Timeout)); err != nil {
+			conn.Close()
+			return nil, err
+		}
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, conf)
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		sshConn.Close()
-		return nil, err
+	if conf.Timeout > 0 {
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			sshConn.Close()
+			return nil, err
+		}
 	}
 	return ssh.NewClient(sshConn, chans, reqs), nil
 }
@@ -433,6 +480,9 @@ func (c *client) Close() error {
 	defer c.stateMu.Unlock()
 
 	c.generation++
+	if c.dialCancel != nil {
+		c.dialCancel()
+	}
 	c.closeAllLocked()
 	return nil
 }

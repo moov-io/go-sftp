@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/moov-io/base/log"
 	"github.com/moov-io/go-sftp/internal/sftptest"
+	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
 )
@@ -546,17 +548,99 @@ func TestTimeout_LimitsSSHHandshake(t *testing.T) {
 	proxy := newFreezeProxy(t, srv.Addr)
 	proxy.frozen.Store(true) // accepts TCP, never answers the handshake
 
+	type result struct {
+		cl  Client
+		err error
+	}
 	start := time.Now()
+	res := make(chan result, 1)
+	go func() {
+		cl, err := NewClient(log.NewTestLogger(), &ClientConfig{
+			Hostname:       proxy.addr,
+			Username:       sftptest.Username,
+			Password:       sftptest.Password,
+			Timeout:        300 * time.Millisecond,
+			MaxConnections: 1,
+			HostPublicKeys: []string{srv.HostPublicKey},
+		})
+		res <- result{cl, err}
+	}()
+
+	select {
+	case r := <-res:
+		require.Error(t, r.err)
+		require.NotNil(t, r.cl)
+		require.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond)
+		require.NoError(t, r.cl.Close())
+	case <-time.After(15 * time.Second):
+		t.Fatal("the handshake did not stop at Timeout")
+	}
+}
+
+func TestClose_StopsConnectWithoutTimeout(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	proxy := newFreezeProxy(t, srv.Addr)
+
 	cl, err := NewClient(log.NewTestLogger(), &ClientConfig{
-		Hostname:       proxy.addr,
-		Username:       sftptest.Username,
-		Password:       sftptest.Password,
-		Timeout:        300 * time.Millisecond,
-		MaxConnections: 1,
-		HostPublicKeys: []string{srv.HostPublicKey},
+		Hostname:         proxy.addr,
+		Username:         sftptest.Username,
+		Password:         sftptest.Password,
+		MaxConnections:   1, // no Timeout, so the handshake has no time limit
+		MaxConnectionAge: time.Hour,
+		HostPublicKeys:   []string{srv.HostPublicKey},
 	})
-	require.Error(t, err)
-	require.NotNil(t, cl)
-	require.Less(t, time.Since(start), 10*time.Second)
-	require.NoError(t, cl.Close())
+	require.NoError(t, err)
+	c := cl.(*client)
+	clock := &fakeClock{now: time.Now()}
+	c.now = clock.Now
+	c.stateMu.Lock()
+	c.current.connectedAt = clock.Now()
+	c.stateMu.Unlock()
+
+	// The next call connects again, but the server does not answer.
+	proxy.frozen.Store(true)
+	clock.Advance(time.Hour)
+
+	done := make(chan error, 1)
+	go func() { done <- cl.Ping() }()
+
+	select {
+	case <-proxy.dropped: // the handshake started and the proxy dropped the bytes
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client did not start to connect")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- cl.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call is still waiting for the handshake after Close")
+	}
+}
+
+func TestClearConnectionOnError_NoReconnectAfterClose(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, _ := newAgeClient(t, srv, time.Hour, true)
+
+	// A call got its connection, and then Close ran.
+	require.NoError(t, c.Ping())
+	require.NoError(t, c.Close())
+
+	lost := fmt.Errorf("read: %w", sftp.ErrSSHFxConnectionLost)
+	err := c.clearConnectionOnError(lost)
+	require.ErrorIs(t, err, sftp.ErrSSHFxConnectionLost)
+	require.Nil(t, currentSession(t, c))
+	require.Equal(t, 1, srv.Accepted())
+
+	// The next call connects again.
+	require.NoError(t, c.Ping())
+	require.Equal(t, 2, srv.Accepted())
 }

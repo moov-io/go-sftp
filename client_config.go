@@ -11,7 +11,7 @@ type ClientConfig struct {
 	Username string // SFTP login name
 	Password string // used for password authentication; may be empty when using ClientPrivateKey
 
-	Timeout        time.Duration // TCP connect timeout (ssh.ClientConfig.Timeout); zero means no timeout
+	Timeout        time.Duration // TCP connect and SSH handshake timeout (ssh.ClientConfig.Timeout); zero means no timeout
 	MaxConnections int           // must be >= 1; 0/negative errors from pkg/sftp after SSH connects
 	PacketSize     int           // maximum SFTP packet size in bytes; zero uses the library default
 
