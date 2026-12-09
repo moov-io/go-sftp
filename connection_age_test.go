@@ -529,7 +529,7 @@ type stallList struct {
 	once    sync.Once
 }
 
-func (s stallList) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+func (s *stallList) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	if s.arm.Load() && r.Method == "Stat" {
 		s.once.Do(func() { close(s.started) })
 		<-s.release
@@ -545,7 +545,7 @@ func TestOpenReader_CloseDuringStatReturnsError(t *testing.T) {
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	arm := &atomic.Bool{}
 	handlers := inner
-	handlers.FileList = stallList{inner: inner.FileList, arm: arm, started: started, release: release}
+	handlers.FileList = &stallList{inner: inner.FileList, arm: arm, started: started, release: release}
 
 	srv := sftptest.StartHandlers(t, handlers)
 	c, _ := newAgeClient(t, srv, time.Hour, true)
