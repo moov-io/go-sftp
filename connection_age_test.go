@@ -76,12 +76,19 @@ func newAgeClient(t *testing.T, srv *sftptest.Server, age time.Duration, pinned 
 
 	clock := &fakeClock{now: time.Now()}
 	c.now = clock.Now
-	c.stateMu.Lock()
-	require.NotNil(t, c.current)
-	c.current.connectedAt = clock.Now()
-	c.stateMu.Unlock()
+	setConnectedAt(t, c, clock.Now())
 
 	return c, clock
+}
+
+// setConnectedAt sets the start time of the current session. It unlocks stateMu
+// also when the assertion fails, so the cleanup can call Close.
+func setConnectedAt(t *testing.T, c *client, at time.Time) {
+	t.Helper()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	require.NotNil(t, c.current)
+	c.current.connectedAt = at
 }
 
 func currentSession(t *testing.T, c *client) *session {
@@ -593,9 +600,7 @@ func TestClose_StopsConnectWithoutTimeout(t *testing.T) {
 	c := cl.(*client)
 	clock := &fakeClock{now: time.Now()}
 	c.now = clock.Now
-	c.stateMu.Lock()
-	c.current.connectedAt = clock.Now()
-	c.stateMu.Unlock()
+	setConnectedAt(t, c, clock.Now())
 
 	// The next call connects again, but the server does not answer.
 	proxy.frozen.Store(true)

@@ -160,15 +160,18 @@ func (c *client) sessionAt(wantGen *uint64) (*session, error) {
 	c.closeExpiredRetiredLocked(now, age)
 
 	s := c.current
+	expired := false
 	if s != nil && age > 0 && now.Sub(s.connectedAt) >= age {
-		if c.logger != nil {
-			c.logger.Info().Logf("sftp: connection to %s is older than %v, connecting again to check the host key", c.cfg.Hostname, age)
-		}
 		c.retireLocked(now)
 		s = nil
+		expired = true
 	}
 	gen := c.generation
 	c.stateMu.Unlock()
+	if expired && c.logger != nil {
+		// Log without stateMu, so a slow logger does not block Close.
+		c.logger.Info().Logf("sftp: connection to %s is older than %v, connecting again to check the host key", c.cfg.Hostname, age)
+	}
 	if wantGen != nil && gen != *wantGen {
 		return nil, errors.New("sftp: client closed")
 	}
@@ -257,6 +260,25 @@ func (c *client) sessionAt(wantGen *uint64) (*session, error) {
 	c.current = sess
 	c.opGen = gen
 	return sess, nil
+}
+
+// reconnectedSession returns the session after clearConnectionOnError connected again.
+// It fails when Close ran during the call, so a failed call does not start a new connection.
+// It must be called within c.mu.
+func (c *client) reconnectedSession() (*session, error) {
+	c.stateMu.Lock()
+	gen := c.opGen
+	c.stateMu.Unlock()
+	return c.sessionAt(&gen)
+}
+
+// reconnected is like reconnectedSession and returns the SFTP client.
+func (c *client) reconnected() (*sftp.Client, error) {
+	s, err := c.reconnectedSession()
+	if err != nil {
+		return nil, err
+	}
+	return s.client, nil
 }
 
 // clearConnectionOnError accepts any error from a call involving the SSH/SFTP connection.
@@ -462,7 +484,7 @@ func (c *client) Ping() error {
 	}
 	if conn == nil {
 		// clearConnectionOnError connected again, so get the new connection
-		if conn, err = c.connection(); err != nil {
+		if conn, err = c.reconnected(); err != nil {
 			return err
 		}
 	}
@@ -648,7 +670,7 @@ func (c *client) ListFiles(dir string) ([]string, error) {
 	}
 	if conn == nil {
 		// clearConnectionOnError connected again, so get the new connection
-		if conn, err = c.connection(); err != nil {
+		if conn, err = c.reconnected(); err != nil {
 			return nil, err
 		}
 	}
@@ -671,7 +693,7 @@ func (c *client) ListFiles(dir string) ([]string, error) {
 				return nil, err
 			}
 			// The connection was lost and replaced, so use the new connection.
-			if conn, err = c.connection(); err != nil {
+			if conn, err = c.reconnected(); err != nil {
 				return nil, err
 			}
 			if wd, err = conn.Getwd(); err != nil {
@@ -730,7 +752,7 @@ func (c *client) Reader(path string) (*File, error) {
 	}
 	if sess == nil {
 		// clearConnectionOnError connected again, so get the new session
-		if sess, err = c.session(); err != nil {
+		if sess, err = c.reconnectedSession(); err != nil {
 			return nil, err
 		}
 	}
@@ -804,7 +826,7 @@ func (c *client) Walk(dir string, fn fs.WalkDirFunc) error {
 	}
 	if conn == nil {
 		// clearConnectionOnError connected again, so get the new connection
-		if conn, err = c.connection(); err != nil {
+		if conn, err = c.reconnected(); err != nil {
 			return err
 		}
 	}

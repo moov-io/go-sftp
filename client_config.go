@@ -16,11 +16,14 @@ type ClientConfig struct {
 	PacketSize     int           // maximum SFTP packet size in bytes; zero uses the library default
 
 	// MaxConnectionAge is the maximum time that the client uses one SSH connection.
-	// The SSH library checks the server host key only during the SSH handshake. Thus a
-	// client that keeps one connection open does not see a host key that changes
-	// on the server. When the connection is at least MaxConnectionAge old, the next
-	// client call closes it and connects again. The new handshake checks the host key
-	// again, and a key that does not match causes ErrHostKeyMismatch.
+	// The SSH library calls the host key check in the first key exchange of a
+	// connection. It calls it again in a later key exchange (rekey) only if the
+	// server presents a different host key. A server that changes its host key
+	// can keep the old key on a connection that is open, so a client that keeps
+	// one connection open can keep using the old key. When the connection is at
+	// least MaxConnectionAge old, the next client call closes it and connects
+	// again. The new handshake checks the host key again, and a key that does not
+	// match causes ErrHostKeyMismatch.
 	//
 	// The age starts when the connection opens. It is not an idle timeout.
 	// The client checks the age only at the start of a call, so a call that is in
