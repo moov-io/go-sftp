@@ -25,7 +25,8 @@ type ClientConfig struct {
 	// again. The new handshake checks the host key again, and a key that does not
 	// match causes ErrHostKeyMismatch.
 	//
-	// The age starts when the connection opens. It is not an idle timeout.
+	// The age starts when the client starts to connect, including the SSH
+	// handshake and SFTP setup. It is not an idle timeout.
 	// The client checks the age only at the start of a call, so a call that is in
 	// progress is not interrupted. Open copies the file after it releases the client
 	// lock; that copy is still the Open call, so the connection stays open until the

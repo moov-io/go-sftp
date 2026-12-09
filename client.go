@@ -215,6 +215,9 @@ func (c *client) sessionAt(wantGen *uint64) (*session, error) {
 		c.stateMu.Unlock()
 	}()
 
+	// Age starts when this connect attempt starts, so handshake and SFTP setup
+	// count toward MaxConnectionAge.
+	openedAt := c.timeNow()
 	conn, stdin, stdout, err := sftpConnect(ctx, c.logger, c.cfg)
 	if err != nil {
 		if e := connectingError(ctx); e != nil {
@@ -262,7 +265,7 @@ func (c *client) sessionAt(wantGen *uint64) (*session, error) {
 	sess := &session{
 		conn:        conn,
 		client:      client,
-		connectedAt: c.timeNow(),
+		connectedAt: openedAt,
 	}
 
 	c.stateMu.Lock()
@@ -863,17 +866,27 @@ func (c *client) Open(path string) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer r.Close()
+	c.stateMu.Lock()
+	gen := c.opGen
+	c.stateMu.Unlock()
 	defer c.releaseOpen(sess)
 
 	// read the entire remote file
 	var buf bytes.Buffer
 	n, err := io.Copy(&buf, r.Contents)
+	_ = r.Close()
 	if err != nil {
 		if !strings.Contains(err.Error(), sftp.ErrInternalInconsistency.Error()) {
 			return nil, fmt.Errorf("sftp: read (n=%d) %s: %w", n, r.Filename, err)
 		}
 		return nil, fmt.Errorf("sftp: read (n=%d) on %s: %w", n, r.Filename, err)
+	}
+
+	c.stateMu.Lock()
+	closed := c.generation != gen
+	c.stateMu.Unlock()
+	if closed {
+		return nil, errors.New("sftp: client closed")
 	}
 
 	return &File{
