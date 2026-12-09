@@ -5,9 +5,9 @@
 package sftptest
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"fmt"
 	"net"
 	"os"
@@ -145,7 +145,7 @@ func serve(t testing.TB, opts serveOpts) *Server {
 	newConfig := func(hostKey ssh.Signer) *ssh.ServerConfig {
 		config := &ssh.ServerConfig{
 			PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-				if c.User() == Username && string(pass) == Password {
+				if c.User() == Username && subtle.ConstantTimeCompare(pass, []byte(Password)) == 1 {
 					return nil, nil
 				}
 				return nil, fmt.Errorf("rejected")
@@ -154,7 +154,7 @@ func serve(t testing.TB, opts serveOpts) *Server {
 		if opts.clientPub != nil {
 			want := opts.clientPub.Marshal()
 			config.PublicKeyCallback = func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-				if c.User() == Username && bytes.Equal(key.Marshal(), want) {
+				if c.User() == Username && subtle.ConstantTimeCompare(key.Marshal(), want) == 1 {
 					return nil, nil
 				}
 				return nil, fmt.Errorf("unknown public key")
