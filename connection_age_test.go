@@ -322,8 +322,10 @@ func TestMaxConnectionAge_UnclosedReaderClosedAfterNextAge(t *testing.T) {
 
 type stallGet struct {
 	inner   sftp.FileReader
+	path    string
 	started chan struct{}
 	release <-chan struct{}
+	start   *sync.Once
 }
 
 func (s stallGet) Fileread(r *sftp.Request) (io.ReaderAt, error) {
@@ -331,20 +333,27 @@ func (s stallGet) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &stallReaderAt{ReaderAt: ra, started: s.started, release: s.release}, nil
+	if s.path != "" && r.Filepath != s.path {
+		return ra, nil
+	}
+	return &stallReaderAt{ReaderAt: ra, started: s.started, release: s.release, once: s.start}, nil
 }
 
 type stallReaderAt struct {
 	io.ReaderAt
 	started chan struct{}
 	release <-chan struct{}
-	once    sync.Once
+	once    *sync.Once
 }
 
 func (s *stallReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	s.once.Do(func() { close(s.started) })
 	<-s.release
 	return s.ReaderAt.ReadAt(p, off)
+}
+
+func newStallGet(inner sftp.FileReader, path string, started chan struct{}, release <-chan struct{}) stallGet {
+	return stallGet{inner: inner, path: path, started: started, release: release, start: &sync.Once{}}
 }
 
 func TestMaxConnectionAge_OpenCopySurvivesTwoAges(t *testing.T) {
@@ -354,7 +363,7 @@ func TestMaxConnectionAge_OpenCopySurvivesTwoAges(t *testing.T) {
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	handlers := inner
-	handlers.FileGet = stallGet{inner: inner.FileGet, started: started, release: release}
+	handlers.FileGet = newStallGet(inner.FileGet, "/one.txt", started, release)
 
 	srv := sftptest.StartHandlers(t, handlers)
 	c, clock := newAgeClient(t, srv, time.Hour, true)
@@ -396,6 +405,177 @@ func TestMaxConnectionAge_OpenCopySurvivesTwoAges(t *testing.T) {
 
 	require.Zero(t, retiredCount(c))
 	requireSSHClosed(t, first)
+}
+
+func TestMaxConnectionAge_OpenFinishClosesExpiredRetiredWithReader(t *testing.T) {
+	inner := sftp.InMemHandler()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	handlers := inner
+	handlers.FileGet = newStallGet(inner.FileGet, "/one.txt", started, release)
+
+	srv := sftptest.StartHandlers(t, handlers)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "hello")
+	uploadTestFile(t, c, "/two.txt", "two")
+	first := currentSession(t, c)
+
+	r, err := c.Reader("/two.txt")
+	require.NoError(t, err)
+
+	type openResult struct {
+		f   *File
+		err error
+	}
+	done := make(chan openResult, 1)
+	go func() {
+		f, err := c.Open("/one.txt")
+		done <- openResult{f, err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Open did not start reading")
+	}
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, retiredCount(c))
+	requireSSHOpen(t, first)
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, retiredCount(c))
+	requireSSHOpen(t, first)
+
+	releaseOnce.Do(func() { close(release) })
+	res := <-done
+	require.NoError(t, res.err)
+	got, err := io.ReadAll(res.f)
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(got))
+
+	require.Zero(t, retiredCount(c))
+	requireSSHClosed(t, first)
+
+	_, err = io.ReadAll(r)
+	require.Error(t, err)
+	_ = r.Close()
+}
+
+func TestMaxConnectionAge_OpenFinishKeepsReaderDuringGrace(t *testing.T) {
+	inner := sftp.InMemHandler()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	handlers := inner
+	handlers.FileGet = newStallGet(inner.FileGet, "/one.txt", started, release)
+
+	srv := sftptest.StartHandlers(t, handlers)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "hello")
+	uploadTestFile(t, c, "/two.txt", "two")
+	first := currentSession(t, c)
+
+	r, err := c.Reader("/two.txt")
+	require.NoError(t, err)
+
+	type openResult struct {
+		f   *File
+		err error
+	}
+	done := make(chan openResult, 1)
+	go func() {
+		f, err := c.Open("/one.txt")
+		done <- openResult{f, err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Open did not start reading")
+	}
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, retiredCount(c))
+	requireSSHOpen(t, first)
+
+	releaseOnce.Do(func() { close(release) })
+	res := <-done
+	require.NoError(t, res.err)
+	require.NoError(t, res.f.Close())
+
+	require.Equal(t, 1, retiredCount(c))
+	requireSSHOpen(t, first)
+
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, "two", string(got))
+	require.NoError(t, r.Close())
+	require.Zero(t, retiredCount(c))
+	requireSSHClosed(t, first)
+}
+
+type stallList struct {
+	inner   sftp.FileLister
+	arm     *atomic.Bool
+	started chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (s stallList) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	if s.arm.Load() && r.Method == "Stat" {
+		s.once.Do(func() { close(s.started) })
+		<-s.release
+	}
+	return s.inner.Filelist(r)
+}
+
+func TestOpenReader_CloseDuringStatReturnsError(t *testing.T) {
+	inner := sftp.InMemHandler()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	arm := &atomic.Bool{}
+	handlers := inner
+	handlers.FileList = stallList{inner: inner.FileList, arm: arm, started: started, release: release}
+
+	srv := sftptest.StartHandlers(t, handlers)
+	c, _ := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "hello")
+	arm.Store(true)
+
+	type readerResult struct {
+		f   *File
+		err error
+	}
+	done := make(chan readerResult, 1)
+	go func() {
+		f, err := c.Reader("/one.txt")
+		done <- readerResult{f, err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Reader did not start Stat")
+	}
+
+	require.NoError(t, c.Close())
+	releaseOnce.Do(func() { close(release) })
+
+	res := <-done
+	require.Error(t, res.err)
+	require.Contains(t, res.err.Error(), "client closed")
+	require.Nil(t, res.f)
+	require.Equal(t, 1, srv.Accepted(), "no new connection after Close")
 }
 
 func TestMaxConnectionAge_RetiredClosedAfterFailedReconnect(t *testing.T) {

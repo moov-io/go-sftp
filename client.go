@@ -829,6 +829,22 @@ func (c *client) openReader(path string, holdOpen bool) (*File, *session, error)
 		modTime = stat.ModTime()
 	}
 
+	c.stateMu.Lock()
+	closed := c.generation != c.opGen
+	c.stateMu.Unlock()
+	if closed {
+		// Close already tore down the SSH connection. Do not File.Close, which
+		// waits for a reply on that connection, and do not connect again.
+		contents.once.Do(func() {
+			contents.err = errors.New("sftp: client closed")
+			c.releaseReader(sess)
+		})
+		if holdOpen {
+			c.releaseOpen(sess)
+		}
+		return nil, nil, errors.New("sftp: client closed")
+	}
+
 	return &File{
 		Filename: fd.Name(),
 		Contents: contents,

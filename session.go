@@ -79,9 +79,10 @@ func (c *client) retireLocked(now time.Time) {
 // closeExpiredRetiredLocked closes the retired sessions that were retired more than
 // one MaxConnectionAge ago. Sessions with an in-progress Open copy are skipped, so
 // a Reader file on that same session also stays until the copy finishes. After the
-// copy, a later call closes the session if the extra age has passed. Caller-retained
-// Reader files on a session with no Open copy do not skip this close. The caller
-// must hold c.stateMu.
+// copy finishes, maybeCloseRetiredLocked closes the session if the extra age has
+// already passed, even if a Reader file is still open. Caller-retained Reader files
+// on a session with no Open copy do not skip this close. The caller must hold
+// c.stateMu.
 func (c *client) closeExpiredRetiredLocked(now time.Time, age time.Duration) {
 	if len(c.retired) == 0 {
 		return
@@ -121,11 +122,19 @@ func (c *client) addOpen(s *session) {
 	s.opens++
 }
 
-// maybeCloseRetiredLocked closes s when it is retired and has no Reader files
-// and no Open copies. The caller must hold c.stateMu.
+// maybeCloseRetiredLocked closes s when it is retired and has no Open copies.
+// If Reader files remain, it still closes when the extra MaxConnectionAge has
+// already passed, because an Open copy had been keeping the session past that
+// cutoff. The caller must hold c.stateMu.
 func (c *client) maybeCloseRetiredLocked(s *session) {
-	if s.readers > 0 || s.opens > 0 || s == c.current {
+	if s.opens > 0 || s == c.current {
 		return
+	}
+	if s.readers > 0 {
+		age := c.cfg.maxConnectionAge()
+		if age <= 0 || s.retiredAt.IsZero() || c.timeNow().Sub(s.retiredAt) < age {
+			return
+		}
 	}
 	s.close()
 	c.retired = slices.DeleteFunc(c.retired, func(r *session) bool { return r == s })
@@ -142,7 +151,8 @@ func (c *client) releaseReader(s *session) {
 }
 
 // releaseOpen records that an Open copy on s finished. When s is retired and
-// has no more open Reader files and no Open copies, it is closed.
+// has no more Open copies, it is closed if there are no Reader files, or if
+// the extra MaxConnectionAge has already passed.
 func (c *client) releaseOpen(s *session) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()

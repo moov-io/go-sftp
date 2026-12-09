@@ -9,14 +9,15 @@ IMPROVEMENTS
 - fix: `Ping` and `Reader` use the new connection when the connection is lost and the client connects again.
 - fix: `ListFiles` uses the new connection when the connection is lost during `Getwd`.
 - fix: `Timeout` now also limits the SSH handshake and SFTP setup after the handshake. Before this change, it limited only the TCP connection.
-- fix: `Open` is not interrupted when `MaxConnectionAge` passes during the copy. A file from `Reader` still closes after one more `MaxConnectionAge`.
+- fix: `Open` is not interrupted when `MaxConnectionAge` passes during the copy. A file from `Reader` still closes after one more `MaxConnectionAge`. If an `Open` copy delays that close, the session is closed when the copy finishes if the extra age has already passed.
+- fix: `Reader` and `Open` return an error when `Close` runs before they return the file, and they do not connect again.
 - fix: `HostKeys` copies the pin list before it appends `HostPublicKey`, so two clients that share a `HostPublicKeys` slice do not race when they connect again.
 - fix: do not wait 250ms after a successful SSH connection. The client waits only before it tries again.
 
 BREAKING CHANGES
 
 - `File.Contents` from `Reader` is not the concrete `*sftp.File` type anymore. It is a wrapper that keeps the same methods (for example `ReadAt`, `WriteTo`, `Seek` and `Stat`). Code that does a type assertion to `*sftp.File` must change.
-- With the default `MaxConnectionAge`, a client opens a new SSH connection each hour. On servers that allow only one session for each user, close `Reader` files before the age passes, or set a negative `MaxConnectionAge`.
+- With the default `MaxConnectionAge`, the first call at or after one hour opens a new SSH connection and checks the host key again. An idle client does not reconnect in the background. On servers that allow only one session for each user, close `Reader` files before the age passes, or set a negative `MaxConnectionAge`.
 
 ## v0.16.5 (Released 2026-12-02)
 
