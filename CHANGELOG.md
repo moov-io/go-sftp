@@ -1,4 +1,4 @@
-## v0.17.0 (Unreleased)
+## v0.17.0 (Released 2026-12-10)
 
 IMPROVEMENTS
 
@@ -19,6 +19,11 @@ BREAKING CHANGES
 
 - `File.Contents` from `Reader` is not the concrete `*sftp.File` type anymore. It is a wrapper that keeps the same methods (for example `ReadAt`, `WriteTo`, `Seek` and `Stat`). Code that does a type assertion to `*sftp.File` must change.
 - With the default `MaxConnectionAge`, the first call at or after one hour opens a new SSH connection and checks the host key again. An idle client does not reconnect in the background. On servers that allow only one session for each user, close `Reader` files before the age passes, or set a negative `MaxConnectionAge`.
+
+BUILD
+
+- fix(deps): update module golang.org/x/crypto to v0.61.0 (#378)
+- chore(deps): update go toolchain directive to v1.27.5 (#376)
 
 ## v0.16.5 (Released 2026-12-02)
 
