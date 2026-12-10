@@ -869,11 +869,22 @@ func (c *client) Open(path string) (*File, error) {
 	c.stateMu.Lock()
 	gen := c.opGen
 	c.stateMu.Unlock()
-	defer c.releaseOpen(sess)
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		c.releaseOpen(sess)
+	}
+	defer release()
 
 	// read the entire remote file
 	var buf bytes.Buffer
 	n, err := io.Copy(&buf, r.Contents)
+	// Drop the copy hold before File.Close, so age cleanup does not wait for
+	// the remote close reply.
+	release()
 	_ = r.Close()
 	if err != nil {
 		if !strings.Contains(err.Error(), sftp.ErrInternalInconsistency.Error()) {
