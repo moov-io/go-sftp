@@ -1,3 +1,25 @@
+## v0.17.0 (Unreleased)
+
+IMPROVEMENTS
+
+- feat: add `ClientConfig.MaxConnectionAge` (default one hour). When a connection is older than this age, the next call opens a new connection, so that the server host key is checked again. Before this change, a client that kept one connection open did not see a host key that changed on the server. A negative value keeps the old behavior. (moov-io/achgateway#199)
+- feat: export `ErrHostKeyMismatch`. The connection does not try again when the host key does not match.
+- fix: close the SSH connection when the SFTP connection check fails before the client connects again. Before this change, the old SSH connection stayed open.
+- fix: `Close` now locks the connection state and clears it, and also closes old connections that open `Reader` files use. `Close` does not wait for a call that holds the client lock. It stops a connection attempt that is in progress, and a call that was using the connection fails with an error and does not connect again.
+- fix: `Ping` and `Reader` use the new connection when the connection is lost and the client connects again.
+- fix: `ListFiles` uses the new connection when the connection is lost during `Getwd`.
+- fix: `Timeout` now also limits the SSH handshake and SFTP setup after the handshake. Before this change, it limited only the TCP connection. SFTP setup after the SSH dial uses one `Timeout` for the subsystem and `NewClientPipe`.
+- fix: `Open` is not interrupted when `MaxConnectionAge` passes during the copy. A file from `Reader` still closes after one more `MaxConnectionAge`. If an `Open` copy delays that close, the session is closed when the copy finishes if the extra age has already passed. Closing one `Reader` file does not close other `Reader` files on that session.
+- fix: `Reader` and `Open` return an error when `Close` runs before they return the file, and they do not connect again. `Open` also returns that error if `Close` runs after the copy finishes. `Open` drops its copy hold before it waits for the remote file close.
+- fix: `MaxConnectionAge` starts when the connect attempt starts, so SSH handshake and SFTP setup count toward the age.
+- fix: `HostKeys` copies the pin list before it appends `HostPublicKey`, so two clients that share a `HostPublicKeys` slice do not race when they connect again.
+- fix: do not wait 250ms after a successful SSH connection. The client waits only before it tries again.
+
+BREAKING CHANGES
+
+- `File.Contents` from `Reader` is not the concrete `*sftp.File` type anymore. It is a wrapper that keeps the same methods (for example `ReadAt`, `WriteTo`, `Seek` and `Stat`). Code that does a type assertion to `*sftp.File` must change.
+- With the default `MaxConnectionAge`, the first call at or after one hour opens a new SSH connection and checks the host key again. An idle client does not reconnect in the background. On servers that allow only one session for each user, close `Reader` files before the age passes, or set a negative `MaxConnectionAge`.
+
 ## v0.16.5 (Released 2026-12-02)
 
 BUILD

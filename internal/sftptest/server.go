@@ -5,9 +5,9 @@
 package sftptest
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"fmt"
 	"net"
 	"os"
@@ -29,6 +29,29 @@ type Server struct {
 	Addr          string
 	HostPublicKey string
 	Root          string
+
+	signer   atomic.Pointer[ssh.Signer]
+	accepted atomic.Int64
+}
+
+// SetHostKey changes the host key for new connections. Connections that are
+// open keep the old key, as a real SSH server does after a key change.
+// It also updates HostPublicKey, so do not call it while another goroutine reads HostPublicKey.
+func (s *Server) SetHostKey(signer ssh.Signer) {
+	s.signer.Store(&signer)
+	s.HostPublicKey = string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
+}
+
+// Accepted returns the number of TCP connections that the server accepted and served.
+func (s *Server) Accepted() int {
+	return int(s.accepted.Load())
+}
+
+func (s *Server) hostSigner() ssh.Signer {
+	if p := s.signer.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 type serveOpts struct {
@@ -38,6 +61,7 @@ type serveOpts struct {
 	ready     *atomic.Bool
 	signer    ssh.Signer
 	listener  net.Listener
+	noSFTP    bool
 }
 
 // Start serves the OS directory at root as a chrooted SFTP filesystem.
@@ -70,6 +94,19 @@ func Start(t testing.TB, root string) *Server {
 func StartInMemory(t testing.TB) *Server {
 	t.Helper()
 	return serve(t, serveOpts{handlers: sftp.InMemHandler()})
+}
+
+// StartHandlers serves custom SFTP request handlers.
+func StartHandlers(t testing.TB, handlers sftp.Handlers) *Server {
+	t.Helper()
+	return serve(t, serveOpts{handlers: handlers})
+}
+
+// StartNoSFTP completes the SSH handshake and then does not serve SFTP, so
+// client setup after the handshake waits until Timeout or Close.
+func StartNoSFTP(t testing.TB) *Server {
+	t.Helper()
+	return serve(t, serveOpts{noSFTP: true})
 }
 
 // StartWorkDir serves workDir with pkg/sftp.NewServer so Getwd is workDir,
@@ -119,24 +156,27 @@ func serve(t testing.TB, opts serveOpts) *Server {
 		}
 	}
 
-	config := &ssh.ServerConfig{
-		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			if c.User() == Username && string(pass) == Password {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("rejected")
-		},
-	}
-	if opts.clientPub != nil {
-		want := opts.clientPub.Marshal()
-		config.PublicKeyCallback = func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			if c.User() == Username && bytes.Equal(key.Marshal(), want) {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("unknown public key")
+	newConfig := func(hostKey ssh.Signer) *ssh.ServerConfig {
+		config := &ssh.ServerConfig{
+			PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+				if c.User() == Username && subtle.ConstantTimeCompare(pass, []byte(Password)) == 1 {
+					return nil, nil
+				}
+				return nil, fmt.Errorf("rejected")
+			},
 		}
+		if opts.clientPub != nil {
+			want := opts.clientPub.Marshal()
+			config.PublicKeyCallback = func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+				if c.User() == Username && subtle.ConstantTimeCompare(key.Marshal(), want) == 1 {
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unknown public key")
+			}
+		}
+		config.AddHostKey(hostKey)
+		return config
 	}
-	config.AddHostKey(signer)
 
 	ln := opts.listener
 	if ln == nil {
@@ -153,9 +193,9 @@ func serve(t testing.TB, opts serveOpts) *Server {
 	done := make(chan struct{})
 
 	srv := &Server{
-		Addr:          ln.Addr().String(),
-		HostPublicKey: string(ssh.MarshalAuthorizedKey(signer.PublicKey())),
+		Addr: ln.Addr().String(),
 	}
+	srv.SetHostKey(signer)
 
 	t.Cleanup(func() {
 		mu.Lock()
@@ -189,14 +229,15 @@ func serve(t testing.TB, opts serveOpts) *Server {
 			}
 			conns = append(conns, conn)
 			mu.Unlock()
-			go handleSSH(conn, config, opts.handlers, opts.workDir)
+			srv.accepted.Add(1)
+			go handleSSH(conn, newConfig(srv.hostSigner()), opts)
 		}
 	}()
 
 	return srv
 }
 
-func handleSSH(nConn net.Conn, config *ssh.ServerConfig, handlers sftp.Handlers, workDir string) {
+func handleSSH(nConn net.Conn, config *ssh.ServerConfig, opts serveOpts) {
 	defer nConn.Close()
 
 	sconn, chans, reqs, err := ssh.NewServerConn(nConn, config)
@@ -207,6 +248,11 @@ func handleSSH(nConn net.Conn, config *ssh.ServerConfig, handlers sftp.Handlers,
 
 	go ssh.DiscardRequests(reqs)
 
+	if opts.noSFTP {
+		_ = sconn.Wait()
+		return
+	}
+
 	for newChannel := range chans {
 		if newChannel.ChannelType() != "session" {
 			_ = newChannel.Reject(ssh.UnknownChannelType, "unknown channel type")
@@ -216,7 +262,7 @@ func handleSSH(nConn net.Conn, config *ssh.ServerConfig, handlers sftp.Handlers,
 		if err != nil {
 			return
 		}
-		go serveSFTP(channel, requests, handlers, workDir)
+		go serveSFTP(channel, requests, opts.handlers, opts.workDir)
 	}
 }
 

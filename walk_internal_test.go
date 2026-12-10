@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"path"
 	"testing"
+	"time"
 
 	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/require"
@@ -42,7 +43,7 @@ func newInMemoryClient(t *testing.T, files ...string) *client {
 		require.NoError(t, fd.Close())
 	}
 
-	return &client{client: conn}
+	return &client{current: &session{client: conn, connectedAt: time.Now()}}
 }
 
 func TestWalk_SkipDirOnlySkipsThatDirectory(t *testing.T) {

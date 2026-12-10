@@ -13,16 +13,19 @@
 // ClientConfig. If the initial connection fails, NewClient still returns a
 // non-nil Client along with the error so later calls can retry. Set at least
 // one of HostPublicKey or HostPublicKeys; leaving both empty disables host-key
-// verification.
+// verification. The client opens a new connection, and thus checks the host key
+// again, when its connection is older than ClientConfig.MaxConnectionAge.
 package go_sftp
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	posixpath "path"
 	"strings"
@@ -66,9 +69,19 @@ type client struct {
 	logger log.Logger
 	cfg    ClientConfig
 
-	mu     sync.Mutex // protects all read/write methods
-	conn   *ssh.Client
-	client *sftp.Client
+	mu sync.Mutex // protects all read/write methods
+
+	// stateMu guards current, retired and generation. Close and the Close of Reader files
+	// lock only stateMu, and stateMu is never held during network calls, so they
+	// do not wait for a call that holds mu.
+	stateMu    sync.Mutex
+	current    *session
+	retired    []*session
+	generation uint64 // incremented by Close
+	dialCancel func() // stops the connection attempt that is in progress, if any
+	opGen      uint64 // generation when the call in progress got its connection; guarded by stateMu
+
+	now func() time.Time // for tests; nil uses time.Now
 }
 
 // NewClient returns an SFTP client for cfg.
@@ -114,45 +127,143 @@ func NewClient(logger log.Logger, cfg *ClientConfig) (Client, error) {
 //
 // connection must be called within a mutex lock.
 func (c *client) connection() (*sftp.Client, error) {
+	s, err := c.session()
+	if err != nil {
+		return nil, err
+	}
+	return s.client, nil
+}
+
+// session returns the current session, and connects when there is no usable session.
+// When the current session is older than MaxConnectionAge, session connects again so
+// that the host key is checked again. It never uses the old session after a failed reconnect.
+//
+// session must be called within a mutex lock (c.mu). It locks c.stateMu only for short steps.
+func (c *client) session() (*session, error) {
+	return c.sessionAt(nil)
+}
+
+// sessionAt is session, except that when wantGen is not nil it returns an error
+// if Close ran after the generation *wantGen. It must be called within c.mu.
+func (c *client) sessionAt(wantGen *uint64) (*session, error) {
 	if c == nil {
 		return nil, errors.New("nil client / config")
 	}
 
-	if c.client != nil {
-		// Verify the connection works and if not drop through and reconnect
-		if _, err := c.client.Getwd(); err == nil {
-			return c.client, nil
-		} else {
-			// Our connection is having issues, so retry connecting
-			c.client.Close()
-		}
+	// Look at the current session with a short lock. The health check and the
+	// connection attempt below run without stateMu. Close closes the current
+	// session and cancels a connection attempt, so it can stop a call that waits
+	// for an unresponsive server.
+	c.stateMu.Lock()
+	now := c.timeNow()
+	age := c.cfg.maxConnectionAge()
+	c.closeExpiredRetiredLocked(now, age)
+
+	s := c.current
+	expired := false
+	if s != nil && age > 0 && now.Sub(s.connectedAt) >= age {
+		c.retireLocked(now)
+		s = nil
+		expired = true
+	}
+	gen := c.generation
+	c.stateMu.Unlock()
+	if expired && c.logger != nil {
+		// Log without stateMu, so a slow logger does not block Close.
+		c.logger.Info().Logf("sftp: connection to %s is older than %v, connecting again to check the host key", c.cfg.Hostname, age)
+	}
+	if wantGen != nil && gen != *wantGen {
+		return nil, errors.New("sftp: client closed")
 	}
 
-	conn, stdin, stdout, err := sftpConnect(c.logger, c.cfg)
+	if s != nil {
+		// Verify the connection works and if not drop through and reconnect
+		if _, err := s.client.Getwd(); err == nil {
+			c.stateMu.Lock()
+			defer c.stateMu.Unlock()
+			if c.generation != gen || c.current != s {
+				return nil, errors.New("sftp: client closed")
+			}
+			c.opGen = gen
+			return s, nil
+		}
+		// Our connection is having issues, so close it and connect again
+		c.stateMu.Lock()
+		if c.generation != gen {
+			c.stateMu.Unlock()
+			return nil, errors.New("sftp: client closed")
+		}
+		if c.current == s {
+			c.teardownLocked()
+		}
+		c.stateMu.Unlock()
+	}
+
+	// Close cancels ctx, which stops a connection attempt that waits for the server.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.stateMu.Lock()
+	if c.generation != gen {
+		c.stateMu.Unlock()
+		return nil, errors.New("sftp: client closed")
+	}
+	c.dialCancel = cancel
+	c.stateMu.Unlock()
+	defer func() {
+		c.stateMu.Lock()
+		c.dialCancel = nil
+		c.stateMu.Unlock()
+	}()
+
+	// Age starts when this connect attempt starts, so handshake and SFTP setup
+	// count toward MaxConnectionAge.
+	openedAt := c.timeNow()
+	conn, client, err := sftpConnect(ctx, c.logger, c.cfg)
 	if err != nil {
+		if e := connectingError(ctx); e != nil {
+			return nil, e
+		}
+		if errors.Is(err, errConnectTimeout) || errors.Is(err, errConnectClosed) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("sftp: %w", err)
 	}
-	c.conn = conn
 
-	// Setup our SFTP client
-	var opts = []sftp.ClientOption{
-		sftp.MaxConcurrentRequestsPerFile(c.cfg.MaxConnections),
-	}
-	if c.cfg.PacketSize > 0 {
-		opts = append(opts, sftp.MaxPacket(c.cfg.PacketSize))
+	sess := &session{
+		conn:        conn,
+		client:      client,
+		connectedAt: openedAt,
 	}
 
-	// client, err := sftp.NewClient(conn, opts...)
-	client, err := sftp.NewClientPipe(stdout, stdin, opts...)
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.generation != gen {
+		// Close ran while this call was connecting, so do not keep the new connection.
+		sess.close()
+		return nil, errConnectClosed
+	}
+	c.current = sess
+	c.opGen = gen
+	return sess, nil
+}
+
+// reconnectedSession returns the session after clearConnectionOnError connected again.
+// It fails when Close ran during the call, so a failed call does not start a new connection.
+// It must be called within c.mu.
+func (c *client) reconnectedSession() (*session, error) {
+	c.stateMu.Lock()
+	gen := c.opGen
+	c.stateMu.Unlock()
+	return c.sessionAt(&gen)
+}
+
+// reconnected is like reconnectedSession and returns the SFTP client.
+func (c *client) reconnected() (*sftp.Client, error) {
+	s, err := c.reconnectedSession()
 	if err != nil {
-		if conn != nil {
-			go conn.Close()
-		}
-		return nil, fmt.Errorf("sftp: sftp connect: %w", err)
+		return nil, err
 	}
-	c.client = client
-
-	return c.client, nil
+	return s.client, nil
 }
 
 // clearConnectionOnError accepts any error from a call involving the SSH/SFTP connection.
@@ -174,16 +285,19 @@ func (c *client) clearConnectionOnError(err error) error {
 		errors.Is(err, sftp.ErrSSHFxNoConnection),
 		errors.Is(err, sftp.ErrSSHFxConnectionLost):
 		// Teardown the existing connections
-		if c.conn != nil {
-			c.conn.Close()
-			c.conn = nil
+		c.stateMu.Lock()
+		gen := c.opGen
+		if c.generation != gen {
+			// Close ran during this call, so do not connect again.
+			c.stateMu.Unlock()
+			return err
 		}
-		if c.client != nil {
-			c.client.Close()
-			c.client = nil
-		}
-		// Reconnect if needed and replace the initial error
-		_, err = c.connection()
+		c.teardownLocked()
+		c.stateMu.Unlock()
+
+		// Reconnect if needed and replace the initial error. The reconnect fails
+		// when Close runs after the check above.
+		_, err = c.sessionAt(&gen)
 	}
 	return err
 }
@@ -200,7 +314,7 @@ var (
 	}
 )
 
-func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteCloser, io.Reader, error) {
+func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh.Client, *sftp.Client, error) {
 	conf := &ssh.ClientConfig{
 		User:    cfg.Username,
 		Timeout: cfg.Timeout,
@@ -210,7 +324,7 @@ func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteClos
 	if hostKeys := cfg.HostKeys(); len(hostKeys) > 0 {
 		callback, err := NewMultiKeyCallback(hostKeys)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		conf.HostKeyCallback = callback
 	} else {
@@ -227,7 +341,7 @@ func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteClos
 	if cfg.ClientPrivateKey != "" {
 		signer, err := readSigner(cfg.ClientPrivateKey, cfg.ClientPrivateKeyPassword)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("sftpConnect: failed to read client private key: %w", err)
+			return nil, nil, fmt.Errorf("sftpConnect: failed to read client private key: %w", err)
 		}
 		conf.Auth = append(conf.Auth, ssh.PublicKeys(signer))
 	}
@@ -236,50 +350,146 @@ func sftpConnect(logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteClos
 	var client *ssh.Client
 	var err error
 	for i := 0; i < 3; i++ {
-		if client == nil {
-			if i > 0 {
-				sftpConnectionRetries.With("hostname", cfg.Hostname).Add(1)
+		if i > 0 {
+			sftpConnectionRetries.With("hostname", cfg.Hostname).Add(1)
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-ctx.Done():
 			}
-			client, err = ssh.Dial("tcp", cfg.Hostname, conf) // retry connection
-			time.Sleep(250 * time.Millisecond)
+		}
+		client, err = dialSSH(ctx, cfg.Hostname, conf) // retry connection
+		if client != nil || errors.Is(err, ErrHostKeyMismatch) || ctx.Err() != nil {
+			break // a new try cannot fix a host key that does not match
 		}
 	}
 	if client == nil {
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("sftpConnect: %w", err)
+			return nil, nil, fmt.Errorf("sftpConnect: %w", err)
 		}
-		return nil, nil, nil, fmt.Errorf("sftpConnect: unable to establish ssh connection")
+		return nil, nil, fmt.Errorf("sftpConnect: unable to establish ssh connection")
 	}
+
+	// Bound NewSession, RequestSubsystem, the pipes, and NewClientPipe with
+	// one Timeout. The dial loop above uses Timeout on each try, so one
+	// deadline must not cover the retries and this setup together.
+	setupCtx, stopSetup := withTimeout(ctx, cfg.Timeout)
+	defer stopSetup()
+
+	// Close the connection when setupCtx is canceled, so that the setup below does not wait for the server.
+	stopClose := context.AfterFunc(setupCtx, func() { client.Close() })
 
 	session, err := client.NewSession()
 	if err != nil {
-		if client != nil {
-			go client.Close()
-		}
-		return nil, nil, nil, err
+		return nil, nil, abortSetup(client, stopClose, setupCtx, err)
 	}
 	if err = session.RequestSubsystem("sftp"); err != nil {
-		if client != nil {
-			go client.Close()
-		}
-		return nil, nil, nil, err
+		return nil, nil, abortSetup(client, stopClose, setupCtx, err)
 	}
 	pw, err := session.StdinPipe()
 	if err != nil {
-		if client != nil {
-			go client.Close()
-		}
-		return nil, nil, nil, err
+		return nil, nil, abortSetup(client, stopClose, setupCtx, err)
 	}
 	pr, err := session.StdoutPipe()
 	if err != nil {
-		if client != nil {
-			go client.Close()
-		}
-		return nil, nil, nil, err
+		return nil, nil, abortSetup(client, stopClose, setupCtx, err)
 	}
 
-	return client, pw, pr, nil
+	var opts = []sftp.ClientOption{
+		sftp.MaxConcurrentRequestsPerFile(cfg.MaxConnections),
+	}
+	if cfg.PacketSize > 0 {
+		opts = append(opts, sftp.MaxPacket(cfg.PacketSize))
+	}
+
+	sftpClient, err := sftp.NewClientPipe(pr, pw, opts...)
+	stopped := stopClose()
+	if err != nil {
+		if stopped {
+			go client.Close()
+		}
+		if e := connectingError(setupCtx); e != nil {
+			return nil, nil, e
+		}
+		return nil, nil, fmt.Errorf("sftp connect: %w", err)
+	}
+	if !stopped {
+		sftpClient.Close()
+		go client.Close()
+		if e := connectingError(setupCtx); e != nil {
+			return nil, nil, e
+		}
+		return nil, nil, errConnectClosed
+	}
+
+	return client, sftpClient, nil
+}
+
+func abortSetup(client *ssh.Client, stopClose func() bool, ctx context.Context, err error) error {
+	go client.Close()
+	stopClose()
+	if e := connectingError(ctx); e != nil {
+		return e
+	}
+	return err
+}
+
+var (
+	errConnectTimeout = errors.New("sftp: timed out while connecting")
+	errConnectClosed  = errors.New("sftp: client closed while connecting")
+)
+
+// withTimeout returns ctx with a deadline of d when d is positive.
+func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+// connectingError returns a timeout or close error when ctx is done.
+func connectingError(ctx context.Context) error {
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errConnectTimeout
+	}
+	return errConnectClosed
+}
+
+// dialSSH is like ssh.Dial, but it stops when ctx is canceled and, when conf.Timeout
+// is set, it applies that time to the SSH handshake too. ssh.Dial uses Timeout only
+// for the TCP connection, so a server that accepts the connection and does not
+// answer would block the handshake.
+func dialSSH(ctx context.Context, addr string, conf *ssh.ClientConfig) (*ssh.Client, error) {
+	dialer := net.Dialer{Timeout: conf.Timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	// Close the connection when ctx is canceled, which stops the handshake.
+	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stopClose()
+
+	if conf.Timeout > 0 {
+		if err := conn.SetDeadline(time.Now().Add(conf.Timeout)); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, conf)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if conf.Timeout > 0 {
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			sshConn.Close()
+			return nil, err
+		}
+	}
+	return ssh.NewClient(sshConn, chans, reqs), nil
 }
 
 func readSigner(raw, passphrase string) (ssh.Signer, error) {
@@ -311,6 +521,12 @@ func (c *client) Ping() error {
 	if err != nil {
 		return err
 	}
+	if conn == nil {
+		// clearConnectionOnError connected again, so get the new connection
+		if conn, err = c.reconnected(); err != nil {
+			return err
+		}
+	}
 
 	_, err = conn.ReadDir(".")
 	c.record(err)
@@ -332,16 +548,20 @@ func (c *client) record(err error) {
 	}
 }
 
+// Close closes the connection and all old connections that open Reader files still use.
+// The client stays usable: the next call connects again.
 func (c *client) Close() error {
 	if c == nil {
 		return nil
 	}
-	if c.client != nil {
-		c.client.Close()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+
+	c.generation++
+	if c.dialCancel != nil {
+		c.dialCancel()
 	}
-	if c.conn != nil {
-		c.conn.Close()
-	}
+	c.closeAllLocked()
 	return nil
 }
 
@@ -487,6 +707,12 @@ func (c *client) ListFiles(dir string) ([]string, error) {
 	if err = c.clearConnectionOnError(err); err != nil {
 		return nil, err
 	}
+	if conn == nil {
+		// clearConnectionOnError connected again, so get the new connection
+		if conn, err = c.reconnected(); err != nil {
+			return nil, err
+		}
+	}
 
 	wd := "."
 	switch {
@@ -501,13 +727,22 @@ func (c *client) ListFiles(dir string) ([]string, error) {
 	case pattern != "":
 		pattern = "[/?]" + pattern + "/*"
 		wd, err = conn.Getwd()
-		if err = c.clearConnectionOnError(err); err != nil {
-			return nil, err
+		if err != nil {
+			if err = c.clearConnectionOnError(err); err != nil {
+				return nil, err
+			}
+			// The connection was lost and replaced, so use the new connection.
+			if conn, err = c.reconnected(); err != nil {
+				return nil, err
+			}
+			if wd, err = conn.Getwd(); err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	var filenames []string
-	err = c.walkNoLock(wd, func(fullPath string, d fs.DirEntry, err error) error {
+	err = c.walkNoLock(conn, wd, func(fullPath string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -546,23 +781,39 @@ func (c *client) ListFiles(dir string) ([]string, error) {
 // Callers should be aware that network errors while reading can occur since contents
 // are streamed from the SFTP server.
 func (c *client) Reader(path string) (*File, error) {
+	f, _, err := c.openReader(path, false)
+	return f, err
+}
+
+func (c *client) openReader(path string, holdOpen bool) (*File, *session, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	conn, err := c.connection()
+	sess, err := c.session()
 	err = c.clearConnectionOnError(err)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if sess == nil {
+		// clearConnectionOnError connected again, so get the new session
+		if sess, err = c.reconnectedSession(); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	fd, err := conn.Open(path)
+	fd, err := sess.client.Open(path)
 	err = c.clearConnectionOnError(err)
 	if err != nil {
-		return nil, fmt.Errorf("sftp: open %s: %w", path, err)
+		return nil, nil, fmt.Errorf("sftp: open %s: %w", path, err)
 	}
 	if fd == nil {
-		return nil, fmt.Errorf("sftp: nil fd after opening %s", path)
+		return nil, nil, fmt.Errorf("sftp: nil fd after opening %s", path)
 	}
+	c.addReader(sess)
+	if holdOpen {
+		c.addOpen(sess)
+	}
+	contents := &readerFile{File: fd, c: c, s: sess}
 
 	var fileinfo fs.FileInfo
 	modTime := time.Now().In(time.UTC)
@@ -571,32 +822,72 @@ func (c *client) Reader(path string) (*File, error) {
 		modTime = stat.ModTime()
 	}
 
+	c.stateMu.Lock()
+	closed := c.generation != c.opGen
+	c.stateMu.Unlock()
+	if closed {
+		// Close already tore down the SSH connection. Do not File.Close, which
+		// waits for a reply on that connection, and do not connect again.
+		contents.once.Do(func() {
+			contents.err = errors.New("sftp: client closed")
+			c.releaseReader(sess)
+		})
+		if holdOpen {
+			c.releaseOpen(sess)
+		}
+		return nil, nil, errors.New("sftp: client closed")
+	}
+
 	return &File{
 		Filename: fd.Name(),
-		Contents: fd,
+		Contents: contents,
 		ModTime:  modTime,
 		fileinfo: fileinfo,
-	}, nil
+	}, sess, nil
 }
 
 // Open will return the contents at path and consume the entire file contents.
 // WARNING: This method can use a lot of memory by consuming the entire file into memory.
+//
+// The copy runs after Open releases the client lock. MaxConnectionAge does not
+// close the connection while that copy is in progress.
 func (c *client) Open(path string) (*File, error) {
-	r, err := c.Reader(path)
+	r, sess, err := c.openReader(path, true)
 	if err != nil {
 		return nil, err
 	}
+	c.stateMu.Lock()
+	gen := c.opGen
+	c.stateMu.Unlock()
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		c.releaseOpen(sess)
+	}
+	defer release()
 
 	// read the entire remote file
 	var buf bytes.Buffer
-	if n, err := io.Copy(&buf, r.Contents); err != nil {
-		r.Close()
-		if err != nil && !strings.Contains(err.Error(), sftp.ErrInternalInconsistency.Error()) {
+	n, err := io.Copy(&buf, r.Contents)
+	// Drop the copy hold before File.Close, so age cleanup does not wait for
+	// the remote close reply.
+	release()
+	_ = r.Close()
+	if err != nil {
+		if !strings.Contains(err.Error(), sftp.ErrInternalInconsistency.Error()) {
 			return nil, fmt.Errorf("sftp: read (n=%d) %s: %w", n, r.Filename, err)
 		}
 		return nil, fmt.Errorf("sftp: read (n=%d) on %s: %w", n, r.Filename, err)
-	} else {
-		r.Close()
+	}
+
+	c.stateMu.Lock()
+	closed := c.generation != gen
+	c.stateMu.Unlock()
+	if closed {
+		return nil, errors.New("sftp: client closed")
 	}
 
 	return &File{
@@ -609,17 +900,30 @@ func (c *client) Open(path string) (*File, error) {
 // Walk will traverse dir and call fs.WalkDirFunc on each entry.
 //
 // Follow the docs for fs.WalkDirFunc for details on traversal. Walk accepts fs.SkipDir to not process directories.
+//
+// fn runs while the client is locked. fn must not call other Client methods, except
+// Close, because they wait for the lock. fn can close File values from Reader.
 func (c *client) Walk(dir string, fn fs.WalkDirFunc) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	return c.walkNoLock(dir, fn)
-}
-
-func (c *client) walkNoLock(dir string, fn fs.WalkDirFunc) error {
 	conn, err := c.connection()
 	if err = c.clearConnectionOnError(err); err != nil {
 		return err
+	}
+	if conn == nil {
+		// clearConnectionOnError connected again, so get the new connection
+		if conn, err = c.reconnected(); err != nil {
+			return err
+		}
+	}
+	return c.walkNoLock(conn, dir, fn)
+}
+
+// walkNoLock walks dir on conn. The caller must hold c.mu.
+func (c *client) walkNoLock(conn *sftp.Client, dir string, fn fs.WalkDirFunc) error {
+	if conn == nil {
+		return errors.New("sftp: no connection")
 	}
 
 	w := conn.Walk(dir)
