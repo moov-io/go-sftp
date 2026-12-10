@@ -123,14 +123,18 @@ func (c *client) addOpen(s *session) {
 }
 
 // maybeCloseRetiredLocked closes s when it is retired and has no Open copies.
-// If Reader files remain, it still closes when the extra MaxConnectionAge has
-// already passed, because an Open copy had been keeping the session past that
-// cutoff. The caller must hold c.stateMu.
-func (c *client) maybeCloseRetiredLocked(s *session) {
+// When closeWithReaders is false, remaining Reader files keep the session.
+// When closeWithReaders is true and Reader files remain, it still closes when
+// the extra MaxConnectionAge has already passed, because an Open copy had been
+// keeping the session past that cutoff. The caller must hold c.stateMu.
+func (c *client) maybeCloseRetiredLocked(s *session, closeWithReaders bool) {
 	if s.opens > 0 || s == c.current {
 		return
 	}
 	if s.readers > 0 {
+		if !closeWithReaders {
+			return
+		}
 		age := c.cfg.maxConnectionAge()
 		if age <= 0 || s.retiredAt.IsZero() || c.timeNow().Sub(s.retiredAt) < age {
 			return
@@ -141,13 +145,15 @@ func (c *client) maybeCloseRetiredLocked(s *session) {
 }
 
 // releaseReader records that a Reader file on s closed. When s is retired and
-// has no more open Reader files and no Open copies, it is closed.
+// has no more open Reader files and no Open copies, it is closed. Other Reader
+// files on s stay open even after the extra MaxConnectionAge; Ping and a
+// finished Open copy still close that session after the extra age.
 func (c *client) releaseReader(s *session) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 
 	s.readers--
-	c.maybeCloseRetiredLocked(s)
+	c.maybeCloseRetiredLocked(s, false)
 }
 
 // releaseOpen records that an Open copy on s finished. When s is retired and
@@ -158,7 +164,7 @@ func (c *client) releaseOpen(s *session) {
 	defer c.stateMu.Unlock()
 
 	s.opens--
-	c.maybeCloseRetiredLocked(s)
+	c.maybeCloseRetiredLocked(s, true)
 }
 
 // readerFile is the File.Contents of a file from Reader. It records the open

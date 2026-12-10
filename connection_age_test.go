@@ -521,6 +521,36 @@ func TestMaxConnectionAge_OpenFinishKeepsReaderDuringGrace(t *testing.T) {
 	requireSSHClosed(t, first)
 }
 
+func TestMaxConnectionAge_ReleaseReaderKeepsSiblingAfterExtraAge(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, clock := newAgeClient(t, srv, time.Hour, true)
+	uploadTestFile(t, c, "/one.txt", "one")
+	uploadTestFile(t, c, "/two.txt", "two")
+	first := currentSession(t, c)
+
+	r1, err := c.Reader("/one.txt")
+	require.NoError(t, err)
+	r2, err := c.Reader("/two.txt")
+	require.NoError(t, err)
+
+	clock.Advance(time.Hour)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, retiredCount(c))
+	requireSSHOpen(t, first)
+
+	clock.Advance(time.Hour)
+	require.NoError(t, r1.Close())
+	require.Equal(t, 1, retiredCount(c))
+	requireSSHOpen(t, first)
+
+	got, err := io.ReadAll(r2)
+	require.NoError(t, err)
+	require.Equal(t, "two", string(got))
+	require.NoError(t, r2.Close())
+	require.Zero(t, retiredCount(c))
+	requireSSHClosed(t, first)
+}
+
 type stallList struct {
 	inner   sftp.FileLister
 	arm     *atomic.Bool

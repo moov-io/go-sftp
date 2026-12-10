@@ -8,8 +8,8 @@ IMPROVEMENTS
 - fix: `Close` now locks the connection state and clears it, and also closes old connections that open `Reader` files use. `Close` does not wait for a call that holds the client lock. It stops a connection attempt that is in progress, and a call that was using the connection fails with an error and does not connect again.
 - fix: `Ping` and `Reader` use the new connection when the connection is lost and the client connects again.
 - fix: `ListFiles` uses the new connection when the connection is lost during `Getwd`.
-- fix: `Timeout` now also limits the SSH handshake and SFTP setup after the handshake. Before this change, it limited only the TCP connection.
-- fix: `Open` is not interrupted when `MaxConnectionAge` passes during the copy. A file from `Reader` still closes after one more `MaxConnectionAge`. If an `Open` copy delays that close, the session is closed when the copy finishes if the extra age has already passed.
+- fix: `Timeout` now also limits the SSH handshake and SFTP setup after the handshake. Before this change, it limited only the TCP connection. SFTP setup after the SSH dial uses one `Timeout` for the subsystem and `NewClientPipe`.
+- fix: `Open` is not interrupted when `MaxConnectionAge` passes during the copy. A file from `Reader` still closes after one more `MaxConnectionAge`. If an `Open` copy delays that close, the session is closed when the copy finishes if the extra age has already passed. Closing one `Reader` file does not close other `Reader` files on that session.
 - fix: `Reader` and `Open` return an error when `Close` runs before they return the file, and they do not connect again. `Open` also returns that error if `Close` runs after the copy finishes. `Open` drops its copy hold before it waits for the remote file close.
 - fix: `MaxConnectionAge` starts when the connect attempt starts, so SSH handshake and SFTP setup count toward the age.
 - fix: `HostKeys` copies the pin list before it appends `HostPublicKey`, so two clients that share a `HostPublicKeys` slice do not race when they connect again.

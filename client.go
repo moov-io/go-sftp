@@ -218,7 +218,7 @@ func (c *client) sessionAt(wantGen *uint64) (*session, error) {
 	// Age starts when this connect attempt starts, so handshake and SFTP setup
 	// count toward MaxConnectionAge.
 	openedAt := c.timeNow()
-	conn, stdin, stdout, err := sftpConnect(ctx, c.logger, c.cfg)
+	conn, client, err := sftpConnect(ctx, c.logger, c.cfg)
 	if err != nil {
 		if e := connectingError(ctx); e != nil {
 			return nil, e
@@ -227,39 +227,6 @@ func (c *client) sessionAt(wantGen *uint64) (*session, error) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("sftp: %w", err)
-	}
-
-	// Setup our SFTP client. Timeout covers this step on its own so the
-	// SSH dial retries do not share one deadline with SFTP setup.
-	setupCtx, stopSetup := withTimeout(ctx, c.cfg.Timeout)
-	defer stopSetup()
-
-	var opts = []sftp.ClientOption{
-		sftp.MaxConcurrentRequestsPerFile(c.cfg.MaxConnections),
-	}
-	if c.cfg.PacketSize > 0 {
-		opts = append(opts, sftp.MaxPacket(c.cfg.PacketSize))
-	}
-
-	stopClose := context.AfterFunc(setupCtx, func() { conn.Close() })
-	client, err := sftp.NewClientPipe(stdout, stdin, opts...)
-	stopped := stopClose()
-	if err != nil {
-		if conn != nil {
-			go conn.Close()
-		}
-		if e := connectingError(setupCtx); e != nil {
-			return nil, e
-		}
-		return nil, fmt.Errorf("sftp: sftp connect: %w", err)
-	}
-	if !stopped {
-		client.Close()
-		go conn.Close()
-		if e := connectingError(setupCtx); e != nil {
-			return nil, e
-		}
-		return nil, errConnectClosed
 	}
 
 	sess := &session{
@@ -347,7 +314,7 @@ var (
 	}
 )
 
-func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh.Client, io.WriteCloser, io.Reader, error) {
+func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh.Client, *sftp.Client, error) {
 	conf := &ssh.ClientConfig{
 		User:    cfg.Username,
 		Timeout: cfg.Timeout,
@@ -357,7 +324,7 @@ func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh
 	if hostKeys := cfg.HostKeys(); len(hostKeys) > 0 {
 		callback, err := NewMultiKeyCallback(hostKeys)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		conf.HostKeyCallback = callback
 	} else {
@@ -374,7 +341,7 @@ func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh
 	if cfg.ClientPrivateKey != "" {
 		signer, err := readSigner(cfg.ClientPrivateKey, cfg.ClientPrivateKeyPassword)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("sftpConnect: failed to read client private key: %w", err)
+			return nil, nil, fmt.Errorf("sftpConnect: failed to read client private key: %w", err)
 		}
 		conf.Auth = append(conf.Auth, ssh.PublicKeys(signer))
 	}
@@ -397,14 +364,14 @@ func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh
 	}
 	if client == nil {
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("sftpConnect: %w", err)
+			return nil, nil, fmt.Errorf("sftpConnect: %w", err)
 		}
-		return nil, nil, nil, fmt.Errorf("sftpConnect: unable to establish ssh connection")
+		return nil, nil, fmt.Errorf("sftpConnect: unable to establish ssh connection")
 	}
 
-	// Bound NewSession, RequestSubsystem, and the pipes with Timeout. The
-	// dial loop above uses Timeout on each try, so one deadline must not
-	// cover the retries and this setup together.
+	// Bound NewSession, RequestSubsystem, the pipes, and NewClientPipe with
+	// one Timeout. The dial loop above uses Timeout on each try, so one
+	// deadline must not cover the retries and this setup together.
 	setupCtx, stopSetup := withTimeout(ctx, cfg.Timeout)
 	defer stopSetup()
 
@@ -413,25 +380,48 @@ func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh
 
 	session, err := client.NewSession()
 	if err != nil {
-		return nil, nil, nil, abortSetup(client, stopClose, setupCtx, err)
+		return nil, nil, abortSetup(client, stopClose, setupCtx, err)
 	}
 	if err = session.RequestSubsystem("sftp"); err != nil {
-		return nil, nil, nil, abortSetup(client, stopClose, setupCtx, err)
+		return nil, nil, abortSetup(client, stopClose, setupCtx, err)
 	}
 	pw, err := session.StdinPipe()
 	if err != nil {
-		return nil, nil, nil, abortSetup(client, stopClose, setupCtx, err)
+		return nil, nil, abortSetup(client, stopClose, setupCtx, err)
 	}
 	pr, err := session.StdoutPipe()
 	if err != nil {
-		return nil, nil, nil, abortSetup(client, stopClose, setupCtx, err)
+		return nil, nil, abortSetup(client, stopClose, setupCtx, err)
 	}
 
-	if !stopClose() {
-		return nil, nil, nil, abortSetup(client, stopClose, setupCtx, errConnectClosed)
+	var opts = []sftp.ClientOption{
+		sftp.MaxConcurrentRequestsPerFile(cfg.MaxConnections),
+	}
+	if cfg.PacketSize > 0 {
+		opts = append(opts, sftp.MaxPacket(cfg.PacketSize))
 	}
 
-	return client, pw, pr, nil
+	sftpClient, err := sftp.NewClientPipe(pr, pw, opts...)
+	stopped := stopClose()
+	if err != nil {
+		if stopped {
+			go client.Close()
+		}
+		if e := connectingError(setupCtx); e != nil {
+			return nil, nil, e
+		}
+		return nil, nil, fmt.Errorf("sftp connect: %w", err)
+	}
+	if !stopped {
+		sftpClient.Close()
+		go client.Close()
+		if e := connectingError(setupCtx); e != nil {
+			return nil, nil, e
+		}
+		return nil, nil, errConnectClosed
+	}
+
+	return client, sftpClient, nil
 }
 
 func abortSetup(client *ssh.Client, stopClose func() bool, ctx context.Context, err error) error {

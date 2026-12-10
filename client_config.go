@@ -37,9 +37,10 @@ type ClientConfig struct {
 	// A file from Reader that is open when the age passes
 	// keeps its old connection until the file closes, until the first client call after
 	// one more MaxConnectionAge, or until Client.Close, whichever occurs first.
-	// If an Open copy still uses that connection at the later call, the connection
-	// stays open for the copy. When the copy finishes after that extra age, the
-	// connection is closed even if a Reader file is still open.
+	// Closing one Reader file does not close that connection while other Reader
+	// files remain. If an Open copy still uses that connection at the later call, the
+	// connection stays open for the copy. When the copy finishes after that extra age,
+	// the connection is closed even if a Reader file is still open.
 	//
 	// Zero uses DefaultMaxConnectionAge (one hour). A negative value disables
 	// this check, and the client keeps one connection until it fails.
