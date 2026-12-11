@@ -1,9 +1,15 @@
-## v0.17.1 (Released 2026-12-11)
+## v0.17.2 (Released 2026-12-11)
 
 IMPROVEMENTS
 
 - fix: `UploadFile` still writes the file when Stat of the parent directory fails and MkdirAll is denied. Some servers report an existing directory as missing and reject mkdir of that path. Before this change the client returned `sftp: problem creating ... as parent dir` and never opened the file. A Stat or Mkdir error that reconnects the client is used for the next parent-dir call. A failed reconnect still stops the upload.
 - fix: `UploadFile` retries Stat of the parent directory with a trailing slash after a miss, matching the older `filepath.Split` parent path.
+
+## v0.17.1 (Released 2026-12-10)
+
+BUILD
+
+- Update the moov-io modules to the latest releases. (#379)
 
 ## v0.17.0 (Released 2026-12-10)
 
