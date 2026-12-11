@@ -266,13 +266,10 @@ func (c *client) reconnected() (*sftp.Client, error) {
 	return s.client, nil
 }
 
-// clearConnectionOnError accepts any error from a call involving the SSH/SFTP connection.
-// If an error is encountered that causes either connection (SSH or SFTP) to be
-// lost it will tear down the connections. The next invocation of c.connection()
-// will re-establish new connections.
-//
-// When the error is captured by clearConnectionOnError the client will attempt to reconnect
-// and that new connection error will be returned.
+// connectionLost reports whether err is a lost SSH/SFTP connection.
+// It matches the pkg/sftp fxerr sentinels (and wrappers). A *sftp.StatusError
+// from the wire does not match those sentinels with errors.Is, so a server
+// FAILURE or EOF status does not reconnect; only a wrapped sentinel does.
 func connectionLost(err error) bool {
 	// Possible errors from github.com/pkg/sftp/request-errors.go
 	return errors.Is(err, sftp.ErrSSHFxEOF) ||
@@ -282,6 +279,13 @@ func connectionLost(err error) bool {
 		errors.Is(err, sftp.ErrSSHFxConnectionLost)
 }
 
+// clearConnectionOnError accepts any error from a call involving the SSH/SFTP connection.
+// If an error is encountered that causes either connection (SSH or SFTP) to be
+// lost it will tear down the connections. The next invocation of c.connection()
+// will re-establish new connections.
+//
+// When the error is captured by clearConnectionOnError the client will attempt to reconnect
+// and that new connection error will be returned.
 func (c *client) clearConnectionOnError(err error) error {
 	if err == nil {
 		return nil
@@ -636,8 +640,9 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 	// Some servers reject Stat of an existing directory and also reject Mkdir
 	// of that path (the account cannot create a sibling of /). OpenFile is the
 	// source of truth, so mkdir failures do not abort the upload.
+	var mkdirErr error
 	if !c.cfg.SkipDirectoryCreation {
-		conn, err = c.ensureParentDir(conn, posixpath.Dir(path))
+		conn, mkdirErr, err = c.ensureParentDir(conn, posixpath.Dir(path))
 		if err != nil {
 			return err
 		}
@@ -653,6 +658,9 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 	fd, err := conn.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	err = c.clearConnectionOnError(err)
 	if err != nil {
+		if mkdirErr != nil && !connectionLost(mkdirErr) {
+			err = errors.Join(err, fmt.Errorf("creating parent dir %s: %w", posixpath.Dir(path), mkdirErr))
+		}
 		return fmt.Errorf("sftp: problem creating remote file %s: %w", path, err)
 	}
 	if fd == nil {
@@ -692,30 +700,32 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 	return nil
 }
 
-func (c *client) ensureParentDir(conn *sftp.Client, dir string) (*sftp.Client, error) {
+// ensureParentDir tries to create dir. mkdirErr is the MkdirAll result and is
+// advisory. err is a failed reconnect and stops the upload.
+func (c *client) ensureParentDir(conn *sftp.Client, dir string) (next *sftp.Client, mkdirErr error, err error) {
 	if dir == "." {
 		dir = ""
 	}
 	if dir == "" || dir == "/" || conn == nil {
-		return conn, nil
+		return conn, nil, nil
 	}
 	exists, conn, err := c.dirExists(conn, dir)
 	if err != nil {
-		return conn, err
+		return conn, nil, err
 	}
 	if exists || conn == nil {
-		return conn, nil
+		return conn, nil, nil
 	}
 
-	mkdirErr := conn.MkdirAll(dir)
+	mkdirErr = conn.MkdirAll(dir)
 	conn, recErr := c.afterRemoteError(conn, mkdirErr)
 	if mkdirErr != nil && c.logger != nil {
 		c.logger.Info().Logf("sftp: creating parent dir %s failed: %v", dir, mkdirErr)
 	}
 	if recErr != nil {
-		return conn, recErr
+		return conn, mkdirErr, recErr
 	}
-	return conn, nil
+	return conn, mkdirErr, nil
 }
 
 func (c *client) currentClient(conn *sftp.Client) *sftp.Client {
@@ -737,6 +747,8 @@ func (c *client) dirExists(conn *sftp.Client, dir string) (bool, *sftp.Client, e
 	}
 	// Older clients Stat'd the filepath.Split parent, which keeps a trailing
 	// slash. Some servers treat /outbound and /outbound/ differently.
+	// pkg/sftp request servers filepath.Clean the path, so /outbound/ arrives
+	// as /outbound and this retry cannot be distinguished in those tests.
 	return c.statExists(conn, dir+"/")
 }
 

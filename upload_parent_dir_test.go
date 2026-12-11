@@ -6,6 +6,7 @@ package go_sftp_test
 
 import (
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,7 +123,7 @@ func TestClient_UploadFile_parentDirLookupFails(t *testing.T) {
 			wantOnDisk: true,
 		},
 		{
-			name:       "stat failure reconnects then mkdir permission denied",
+			name:       "stat SSH_FX_FAILURE and mkdir permission denied",
 			dir:        "/outbound",
 			statErr:    pkgsftp.ErrSSHFxFailure,
 			mkdirErr:   pkgsftp.ErrSSHFxPermissionDenied,
@@ -149,6 +150,11 @@ func TestClient_UploadFile_parentDirLookupFails(t *testing.T) {
 			disk := filepath.Join(srv.Root, filepath.FromSlash(strings.TrimPrefix(tc.dir, "/")), "file.ach")
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
+				if !tc.createDir {
+					require.ErrorContains(t, err, "creating parent dir "+tc.dir)
+					require.ErrorIs(t, err, fs.ErrPermission)
+					require.ErrorIs(t, err, fs.ErrNotExist)
+				}
 				require.NoFileExists(t, disk)
 				return
 			}

@@ -1,3 +1,10 @@
+## v0.17.3 (Unreleased)
+
+IMPROVEMENTS
+
+- fix: when `OpenFile` fails after a denied parent `MkdirAll`, the returned error also includes the mkdir error, so callers still see `creating parent dir …`. That joined error can match both `fs.ErrNotExist` (from `OpenFile`) and `fs.ErrPermission` (from mkdir). A lost-connection mkdir error is not joined after a successful reconnect.
+- test: a failed reconnect after a lost-connection error during parent-dir handling is returned so `UploadFile` stops. A server `SSH_FX_FAILURE` status still does not match `connectionLost` via `errors.Is`; only wrapped pkg/sftp sentinels reconnect.
+
 ## v0.17.2 (Released 2026-12-11)
 
 IMPROVEMENTS
