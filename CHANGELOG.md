@@ -1,4 +1,4 @@
-## v0.17.1 (Unreleased)
+## v0.17.1 (Released 2026-12-11)
 
 IMPROVEMENTS
 
