@@ -957,6 +957,72 @@ func TestClearConnectionOnError_NoReconnectAfterClose(t *testing.T) {
 	require.Equal(t, 2, srv.Accepted())
 }
 
+func TestConnectionLost_StatusErrorNotSentinel(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "wrapped connection lost sentinel", err: fmt.Errorf("read: %w", sftp.ErrSSHFxConnectionLost), want: true},
+		{name: "failure sentinel", err: sftp.ErrSSHFxFailure, want: true},
+		{name: "wire status failure", err: &sftp.StatusError{Code: uint32(sftp.ErrSSHFxFailure)}, want: false},
+		{name: "wire status permission denied", err: &sftp.StatusError{Code: uint32(sftp.ErrSSHFxPermissionDenied)}, want: false},
+		{name: "not exist", err: fs.ErrNotExist, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, connectionLost(tc.err))
+		})
+	}
+}
+
+func TestAfterRemoteError_ReconnectsAndContinues(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, _ := newAgeClient(t, srv, time.Hour, true)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, srv.Accepted())
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	conn := currentSession(t, c).client
+	lost := fmt.Errorf("stat: %w", sftp.ErrSSHFxConnectionLost)
+	next, err := c.afterRemoteError(conn, lost)
+	require.NoError(t, err)
+	require.NotNil(t, next)
+	require.Equal(t, 2, srv.Accepted())
+}
+
+func TestAfterRemoteError_FailedReconnectStops(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, _ := newAgeClient(t, srv, time.Hour, true)
+	require.NoError(t, c.Ping())
+	require.Equal(t, 1, srv.Accepted())
+
+	srv.SetHostKey(newTestSigner(t))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	conn := currentSession(t, c).client
+	lost := fmt.Errorf("stat: %w", sftp.ErrSSHFxConnectionLost)
+	next, err := c.afterRemoteError(conn, lost)
+	require.ErrorIs(t, err, ErrHostKeyMismatch)
+	require.Nil(t, next)
+}
+
+func TestAfterRemoteError_OrdinaryErrorContinues(t *testing.T) {
+	srv := sftptest.StartInMemory(t)
+	c, _ := newAgeClient(t, srv, time.Hour, true)
+	require.NoError(t, c.Ping())
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	conn := currentSession(t, c).client
+	next, err := c.afterRemoteError(conn, sftp.ErrSSHFxPermissionDenied)
+	require.NoError(t, err)
+	require.Equal(t, conn, next)
+	require.Equal(t, 1, srv.Accepted())
+}
+
 func TestSessionAt_StaleGeneration(t *testing.T) {
 	srv := sftptest.StartInMemory(t)
 	c, _ := newAgeClient(t, srv, time.Hour, true)
