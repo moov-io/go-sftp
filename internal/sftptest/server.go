@@ -69,6 +69,14 @@ type serveOpts struct {
 // Windows CI exercises a case-insensitive server.
 func Start(t testing.TB, root string) *Server {
 	t.Helper()
+	return StartWithHandlers(t, root, nil)
+}
+
+// StartWithHandlers is Start plus an optional wrap of the OS-root handlers.
+// wrap runs after the jail is built, so tests can intercept Stat or Mkdir
+// while OpenFile still writes into root.
+func StartWithHandlers(t testing.TB, root string, wrap func(sftp.Handlers) sftp.Handlers) *Server {
+	t.Helper()
 
 	fs, err := os.OpenRoot(root)
 	if err != nil {
@@ -77,14 +85,16 @@ func Start(t testing.TB, root string) *Server {
 	t.Cleanup(func() { _ = fs.Close() })
 
 	h := &osRoot{root: fs}
-	srv := serve(t, serveOpts{
-		handlers: sftp.Handlers{
-			FileGet:  h,
-			FilePut:  h,
-			FileCmd:  h,
-			FileList: h,
-		},
-	})
+	handlers := sftp.Handlers{
+		FileGet:  h,
+		FilePut:  h,
+		FileCmd:  h,
+		FileList: h,
+	}
+	if wrap != nil {
+		handlers = wrap(handlers)
+	}
+	srv := serve(t, serveOpts{handlers: handlers})
 	srv.Root = root
 	return srv
 }

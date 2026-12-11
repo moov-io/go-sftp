@@ -273,17 +273,20 @@ func (c *client) reconnected() (*sftp.Client, error) {
 //
 // When the error is captured by clearConnectionOnError the client will attempt to reconnect
 // and that new connection error will be returned.
+func connectionLost(err error) bool {
+	// Possible errors from github.com/pkg/sftp/request-errors.go
+	return errors.Is(err, sftp.ErrSSHFxEOF) ||
+		errors.Is(err, sftp.ErrSSHFxFailure) ||
+		errors.Is(err, sftp.ErrSSHFxBadMessage) ||
+		errors.Is(err, sftp.ErrSSHFxNoConnection) ||
+		errors.Is(err, sftp.ErrSSHFxConnectionLost)
+}
+
 func (c *client) clearConnectionOnError(err error) error {
 	if err == nil {
 		return nil
 	}
-	// Possible errors from github.com/pkg/sftp/request-errors.go
-	switch {
-	case errors.Is(err, sftp.ErrSSHFxEOF),
-		errors.Is(err, sftp.ErrSSHFxFailure),
-		errors.Is(err, sftp.ErrSSHFxBadMessage),
-		errors.Is(err, sftp.ErrSSHFxNoConnection),
-		errors.Is(err, sftp.ErrSSHFxConnectionLost):
+	if connectionLost(err) {
 		// Teardown the existing connections
 		c.stateMu.Lock()
 		gen := c.opGen
@@ -300,6 +303,17 @@ func (c *client) clearConnectionOnError(err error) error {
 		_, err = c.sessionAt(&gen)
 	}
 	return err
+}
+
+// afterRemoteError reconnects on a lost connection. A failed reconnect is
+// returned so the caller can stop. Other errors leave the current client in
+// place for the next call.
+func (c *client) afterRemoteError(conn *sftp.Client, err error) (*sftp.Client, error) {
+	cleared := c.clearConnectionOnError(err)
+	if connectionLost(err) && cleared != nil {
+		return nil, cleared
+	}
+	return c.currentClient(conn), nil
 }
 
 // hostKeyCallback logs a one-time warning when host-key checking is skipped.
@@ -612,27 +626,24 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 	if err != nil {
 		return err
 	}
+	if conn == nil {
+		if conn, err = c.reconnected(); err != nil {
+			return err
+		}
+	}
 
 	// Create the directory if it doesn't exist. Remote paths always use '/'.
+	// Some servers reject Stat of an existing directory and also reject Mkdir
+	// of that path (the account cannot create a sibling of /). OpenFile is the
+	// source of truth, so mkdir failures do not abort the upload.
 	if !c.cfg.SkipDirectoryCreation {
-		dir := posixpath.Dir(path)
-		if dir == "." {
-			dir = ""
+		conn, err = c.ensureParentDir(conn, posixpath.Dir(path))
+		if err != nil {
+			return err
 		}
-
-		if dir != "" {
-			info, err := conn.Stat(dir)
-			err = c.clearConnectionOnError(err)
-			if info == nil || err != nil {
-				if os.IsNotExist(err) || strings.Contains(err.Error(), "file does not exist") {
-					err := conn.MkdirAll(dir)
-					err = c.clearConnectionOnError(err)
-					if err != nil {
-						return fmt.Errorf("sftp: problem creating %s as parent dir: %w", dir, err)
-					}
-				} else {
-					return fmt.Errorf("problem checking if %s exists: %w", dir, err)
-				}
+		if conn == nil {
+			if conn, err = c.reconnected(); err != nil {
+				return err
 			}
 		}
 	}
@@ -679,6 +690,63 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 	}
 
 	return nil
+}
+
+func (c *client) ensureParentDir(conn *sftp.Client, dir string) (*sftp.Client, error) {
+	if dir == "." {
+		dir = ""
+	}
+	if dir == "" || dir == "/" || conn == nil {
+		return conn, nil
+	}
+	exists, conn, err := c.dirExists(conn, dir)
+	if err != nil {
+		return conn, err
+	}
+	if exists || conn == nil {
+		return conn, nil
+	}
+
+	mkdirErr := conn.MkdirAll(dir)
+	conn, recErr := c.afterRemoteError(conn, mkdirErr)
+	if mkdirErr != nil && c.logger != nil {
+		c.logger.Info().Logf("sftp: creating parent dir %s failed: %v", dir, mkdirErr)
+	}
+	if recErr != nil {
+		return conn, recErr
+	}
+	return conn, nil
+}
+
+func (c *client) currentClient(conn *sftp.Client) *sftp.Client {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.current != nil && c.current.client != nil {
+		return c.current.client
+	}
+	return conn
+}
+
+func (c *client) dirExists(conn *sftp.Client, dir string) (bool, *sftp.Client, error) {
+	exists, conn, err := c.statExists(conn, dir)
+	if err != nil || exists {
+		return exists, conn, err
+	}
+	if conn == nil || strings.HasSuffix(dir, "/") {
+		return false, conn, nil
+	}
+	// Older clients Stat'd the filepath.Split parent, which keeps a trailing
+	// slash. Some servers treat /outbound and /outbound/ differently.
+	return c.statExists(conn, dir+"/")
+}
+
+func (c *client) statExists(conn *sftp.Client, dir string) (bool, *sftp.Client, error) {
+	info, err := conn.Stat(dir)
+	conn, recErr := c.afterRemoteError(conn, err)
+	if recErr != nil {
+		return false, conn, recErr
+	}
+	return info != nil && err == nil, conn, nil
 }
 
 // ListFiles will return the paths of files within dir. Paths are returned as locations from dir,
