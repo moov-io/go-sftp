@@ -678,7 +678,7 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 		if err != nil {
 			// Skip sync if the remote server doesn't support it
 			if !strings.Contains(err.Error(), "SSH_FX_OP_UNSUPPORTED") {
-				return fmt.Errorf("sftp: problem with sync on %s: %v", path, err)
+				return fmt.Errorf("sftp: problem with sync on %s: %w", path, err)
 			}
 		}
 	}
