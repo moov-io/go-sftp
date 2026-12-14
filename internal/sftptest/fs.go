@@ -116,6 +116,7 @@ func (h *osRoot) Filecmd(r *sftp.Request) error {
 func (h *osRoot) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	name := relName(r.Filepath)
 
+	//nolint:nilaway // pkg/sftp never passes a nil request
 	switch r.Method {
 	case "List":
 		fd, err := h.root.Open(name)
