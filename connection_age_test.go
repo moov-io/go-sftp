@@ -7,6 +7,7 @@ package go_sftp
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"io"
@@ -1037,4 +1038,73 @@ func TestSessionAt_StaleGeneration(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "client closed")
 	require.Equal(t, 1, srv.Accepted(), "no new connection after Close")
+}
+
+func TestClient_PinnedKeyTypeOnServerWithRSAHostKey(t *testing.T) {
+	rsaSigner, err := ssh.NewSignerFromKey(mustRSAKey(t))
+	require.NoError(t, err)
+	srv := sftptest.StartInMemoryExtraHostKeys(t, rsaSigner)
+
+	ed := srv.HostPublicKey
+	rs := string(ssh.MarshalAuthorizedKey(rsaSigner.PublicKey()))
+	require.True(t, strings.HasPrefix(ed, ssh.KeyAlgoED25519))
+
+	connect := func(t *testing.T, keys ...string) error {
+		t.Helper()
+		c, err := NewClient(log.NewTestLogger(), &ClientConfig{
+			Hostname:       srv.Addr,
+			Username:       sftptest.Username,
+			Password:       sftptest.Password,
+			MaxConnections: 1,
+			HostPublicKeys: keys,
+		})
+		if c != nil {
+			defer c.Close()
+		}
+		if err != nil {
+			return err
+		}
+		return c.Ping()
+	}
+
+	require.NoError(t, connect(t, ed), "pin only the ed25519 host key")
+	require.NoError(t, connect(t, rs), "pin only the rsa host key")
+	require.NoError(t, connect(t, ed, rs), "pin both host keys")
+
+	other := string(ssh.MarshalAuthorizedKey(newTestSigner(t).PublicKey()))
+	err = connect(t, other)
+	require.ErrorIs(t, err, ErrHostKeyMismatch, "a different ed25519 key must not match")
+}
+
+func mustRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	return key
+}
+
+func TestClient_PinnedKeyTypeNotOnServer(t *testing.T) {
+	srv := sftptest.StartInMemory(t) // ed25519 only
+	ecdsaKey := "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEQFGqHGgr0e0jyq2ojt1TJgsFdLrn9w6iYXn1oWvuiOQgVAUL/6vrwQQ7ncbqM7/ZOaonx3C2Kr2IZHIXRmVXc="
+
+	c, err := NewClient(log.NewTestLogger(), &ClientConfig{
+		Hostname:       srv.Addr,
+		Username:       sftptest.Username,
+		Password:       sftptest.Password,
+		MaxConnections: 1,
+		HostPublicKeys: []string{ecdsaKey},
+	})
+	if c != nil {
+		defer c.Close()
+	}
+	require.ErrorIs(t, err, ErrHostKeyMismatch)
+	require.Equal(t, 1, srv.Accepted(), "a host key error is not retried")
+}
+
+func TestHostKeyAlgorithms(t *testing.T) {
+	m, err := newMultiKeyCallback([]string{
+		"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPZ3WQItO2r2wfGrjedz9LGwlLFgIUM6GbIpBKvaxiSz",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{ssh.KeyAlgoED25519}, m.hostKeyAlgorithms())
 }

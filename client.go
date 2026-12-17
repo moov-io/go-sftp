@@ -340,11 +340,14 @@ func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh
 	conf.SetDefaults()
 
 	if hostKeys := cfg.HostKeys(); len(hostKeys) > 0 {
-		callback, err := NewMultiKeyCallback(hostKeys)
+		pinned, err := newMultiKeyCallback(hostKeys)
 		if err != nil {
 			return nil, nil, err
 		}
-		conf.HostKeyCallback = callback
+		conf.HostKeyCallback = pinned.check
+		// Offer only the algorithms of the pinned key types, so the server
+		// presents a key that can match.
+		conf.HostKeyAlgorithms = pinned.hostKeyAlgorithms()
 	} else {
 		hostKeyCallbackOnce.Do(func() {
 			hostKeyCallback(logger)
@@ -376,6 +379,12 @@ func sftpConnect(ctx context.Context, logger log.Logger, cfg ClientConfig) (*ssh
 			}
 		}
 		client, err = dialSSH(ctx, cfg.Hostname, conf) // retry connection
+		if err != nil && len(conf.HostKeyAlgorithms) > 0 && isHostKeyNegotiationError(err) {
+			// The server has no host key of a pinned key type. Before the client
+			// limited the host key algorithms, the host key check returned
+			// ErrHostKeyMismatch in this case.
+			err = fmt.Errorf("%w: %w", ErrHostKeyMismatch, err)
+		}
 		if client != nil || errors.Is(err, ErrHostKeyMismatch) || ctx.Err() != nil {
 			break // a new try cannot fix a host key that does not match
 		}
