@@ -2,6 +2,7 @@ package go_sftp
 
 import (
 	"bytes"
+	"crypto/fips140"
 	"errors"
 	"fmt"
 	"net"
@@ -70,11 +71,16 @@ func (m *MultiKeyCallback) hostKeyAlgorithms() []string {
 			add(ssh.KeyAlgoSKECDSA256)
 		case ssh.KeyAlgoSKED25519:
 			add(ssh.KeyAlgoSKED25519)
-		case ssh.KeyAlgoDSA:
-			add(ssh.KeyAlgoDSA)
 		default:
 			return nil
 		}
+	}
+	if fips140.Enabled() {
+		// In FIPS 140 mode, the SSH library does not offer ssh-rsa by default,
+		// because ssh-rsa uses SHA-1.
+		algos = slices.DeleteFunc(algos, func(algo string) bool {
+			return algo == ssh.KeyAlgoRSA
+		})
 	}
 	slices.SortStableFunc(algos, func(a, b string) int {
 		return hostKeyAlgorithmRank(a) - hostKeyAlgorithmRank(b)
