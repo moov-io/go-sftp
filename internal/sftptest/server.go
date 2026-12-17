@@ -62,6 +62,8 @@ type serveOpts struct {
 	signer    ssh.Signer
 	listener  net.Listener
 	noSFTP    bool
+
+	extraHostKeys []ssh.Signer
 }
 
 // Start serves the OS directory at root as a chrooted SFTP filesystem.
@@ -104,6 +106,14 @@ func StartWithHandlers(t testing.TB, root string, wrap func(sftp.Handlers) sftp.
 func StartInMemory(t testing.TB) *Server {
 	t.Helper()
 	return serve(t, serveOpts{handlers: sftp.InMemHandler()})
+}
+
+// StartInMemoryExtraHostKeys is StartInMemory, and the server also has the host
+// keys in extra. The server selects the host key from the algorithms that the
+// client offers.
+func StartInMemoryExtraHostKeys(t testing.TB, extra ...ssh.Signer) *Server {
+	t.Helper()
+	return serve(t, serveOpts{handlers: sftp.InMemHandler(), extraHostKeys: extra})
 }
 
 // StartHandlers serves custom SFTP request handlers.
@@ -185,6 +195,9 @@ func serve(t testing.TB, opts serveOpts) *Server {
 			}
 		}
 		config.AddHostKey(hostKey)
+		for _, extra := range opts.extraHostKeys {
+			config.AddHostKey(extra)
+		}
 		return config
 	}
 
