@@ -21,7 +21,7 @@ Moov's mission is to give developers an easy way to create and integrate bank pr
 
 moov-io/go-sftp provides a simple [SFTP client](https://pkg.go.dev/github.com/moov-io/go-sftp#Client) for uploading, listing, and opening files on an SFTP server.
 
-This project requires **Go 1.26 or higher**. The current `go.mod` also sets `toolchain go1.27.4`.
+This project requires **Go 1.26 or higher**. See `go.mod` for the current `toolchain` version.
 
 The package name is `go_sftp`, so import it with an alias:
 
@@ -40,7 +40,7 @@ func main() {
         Username:       "alice",
         Password:       "correct-horse",
         MaxConnections: 1,
-        HostPublicKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleHostKey"},
+        HostPublicKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPZ3WQItO2r2wfGrjedz9LGwlLFgIUM6GbIpBKvaxiSz"},
     })
     if err != nil {
         // client may still be non-nil; later calls will retry the connection
@@ -107,13 +107,16 @@ The library also includes a [mock client implementation](https://pkg.go.dev/gith
 
 If `HostPublicKey` and `HostPublicKeys` are both empty, the client skips host-key verification (`ssh.InsecureIgnoreHostKey`). A warning is logged when the logger is non-nil. For any server that moves ACH or other financial files, pin the host key.
 
-`HostPublicKeys` accepts one key per slice element, in either of these formats:
+`HostPublicKeys` accepts one key per slice element, in one of these formats:
 
-- an `authorized_keys` line, which is what `ssh-keyscan` prints
+- an `authorized_keys` line
+- a line that `ssh-keyscan` prints (`known_hosts` format, with the host name first)
 - a base64-encoded key
 
+A server can have more than one host key, for example an RSA key and an Ed25519 key. During the handshake, the server selects one of its host keys. If the selected key is not in `HostPublicKeys`, the connection fails with `ErrHostKeyMismatch`. Pin every host key of the server. `ssh-keyscan` without `-t` prints the host keys of the server. Copy each line that is not a comment (`#`).
+
 ```bash
-ssh-keyscan -t ed25519,rsa sftp.example.com
+ssh-keyscan sftp.example.com
 ```
 
 ```go
@@ -122,8 +125,9 @@ cfg := &gosftp.ClientConfig{
     Username:       "alice",
     Password:       "correct-horse",
     MaxConnections: 1,
+    // Pin every host key of the server. This line is an example.
     HostPublicKeys: []string{
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleHostKey",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPZ3WQItO2r2wfGrjedz9LGwlLFgIUM6GbIpBKvaxiSz",
     },
 }
 ```
@@ -171,7 +175,7 @@ Tests start in-process SSH+SFTP servers, so `go test ./...` works on Linux, macO
 
 `go test -short ./...` skips tests that talk to the fixture server and to OpenSSH on `127.0.0.1:2222`.
 
-`make setup` starts [atmoz/sftp](https://github.com/atmoz/sftp) via Docker Compose. When that container is listening on `127.0.0.1:2222`, the suite also runs against OpenSSH. Linux CI starts it; Windows CI relies on the in-process servers.
+`make setup` starts [atmoz/sftp](https://github.com/atmoz/sftp) via Docker Compose. `make setup` needs Docker Compose and `bash`. It uses `bash` to check that the server accepts connections. When that container is listening on `127.0.0.1:2222`, the suite also runs against OpenSSH. Linux CI starts it; Windows CI relies on the in-process servers.
 
 ```
 make setup    # starts atmoz/sftp via docker compose

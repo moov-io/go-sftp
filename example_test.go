@@ -11,7 +11,7 @@ func ExampleClientConfig() {
 		Hostname:       "sftp.example.com:22",
 		Username:       "alice",
 		Password:       "correct-horse",
-		HostPublicKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleHostKey"},
+		HostPublicKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPZ3WQItO2r2wfGrjedz9LGwlLFgIUM6GbIpBKvaxiSz"},
 		MaxConnections: 1,
 	}
 
