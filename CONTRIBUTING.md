@@ -2,17 +2,17 @@
 
 Wow, we really appreciate that you even looked at this section! We are trying to make the world's best atomic building blocks for financial services that accelerate innovation in banking and we need your help!
 
-You only have a fresh set of eyes once! The easiest way to contribute is to give feedback on the documentation that you are reading right now. This can be as simple as sending a message to our Google Group or Slack Community with your feedback or updating the markdown in this documentation and opening a pull request.
+You only have a fresh set of eyes once! The easiest way to contribute is to give feedback on the documentation that you are reading right now. This can be as simple as sending a message to our Slack Community with your feedback or updating the markdown in this documentation and opening a pull request.
 
-Stability is the hallmark of any good software. If you find an edge case that isn't handled please open an GitHub issue with the example data so that we can make our software more robust for everyone. We also welcome pull requests if you want to get your hands dirty.
+Stability is the hallmark of any good software. If you find an edge case that isn't handled please open a GitHub issue with the example data so that we can make our software more robust for everyone. We also welcome pull requests if you want to get your hands dirty.
 
-Have a use case that we don't handle; or handle well! Start the discussion on our Google Group or open a GitHub Issue. We want to make the project meet the needs of the community and keeps you using our code.
+Have a use case that we don't handle; or handle well! Start the discussion on our Slack Community or open a GitHub Issue. We want to make the project meet the needs of the community and keep you using our code.
 
 Please review our [Code of Conduct](https://github.com/moov-io/moov-slack-code-of-conduct) to ensure you agree with the values of this project.
 
 We use GitHub to manage reviews of pull requests.
 
-* If you have a trivial fix or improvement, go ahead and create a pull request, addressing (with `@...`) one or more of the maintainers (see [AUTHORS.md](AUTHORS.md)) in the description of the pull request.
+* If you have a trivial fix or improvement, go ahead and create a pull request, addressing (with `@...`) one or more of the maintainers (see [.github/CODEOWNERS](.github/CODEOWNERS)) in the description of the pull request.
 
 * If you plan to do something more involved, first propose your ideas in a GitHub issue. This will avoid unnecessary work and surely give you and us a good deal of inspiration.
 

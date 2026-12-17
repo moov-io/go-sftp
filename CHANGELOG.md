@@ -1,3 +1,20 @@
+## v0.17.5 (Released 2026-12-17)
+
+BUILD
+
+- Update golang.org/x/crypto to v0.62.0. (#385)
+
+## v0.17.4 (Released 2026-12-15)
+
+IMPROVEMENTS
+
+- client: wrap the sync error when the client uploads a file. (#382)
+
+BUILD
+
+- Update moov-io/base to v0.69.1. (#384)
+- Suppress a false nilaway report in the test filesystem. (#383)
+
 ## v0.17.3 (Released 2026-12-11)
 
 IMPROVEMENTS

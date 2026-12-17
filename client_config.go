@@ -53,7 +53,8 @@ type ClientConfig struct {
 
 	// HostPublicKeys configures multiple SSH public keys to validate the remote server's host key.
 	// Any key provided in HostPublicKey will be appended to this list.
-	// Each element may be an authorized_keys line (the ssh-keyscan default) or a base64-encoded key.
+	// Each element may be an authorized_keys line, a line that ssh-keyscan prints
+	// (known_hosts format), or a base64-encoded key.
 	// If HostPublicKey and HostPublicKeys are both empty, host-key checking is disabled
 	// (ssh.InsecureIgnoreHostKey) and a warning is logged when the logger is non-nil.
 	HostPublicKeys []string
