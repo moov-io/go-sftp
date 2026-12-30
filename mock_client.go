@@ -76,6 +76,8 @@ func (c *MockClient) Delete(path string) error {
 }
 
 func (c *MockClient) UploadFile(path string, contents io.ReadCloser) error {
+	defer contents.Close()
+
 	if c.Err != nil {
 		return c.Err
 	}
@@ -87,7 +89,10 @@ func (c *MockClient) UploadFile(path string, contents io.ReadCloser) error {
 		}
 	}
 
-	bs, _ := io.ReadAll(contents)
+	bs, err := io.ReadAll(contents)
+	if err != nil {
+		return err
+	}
 
 	return os.WriteFile(c.local(path), bs, 0600)
 }
