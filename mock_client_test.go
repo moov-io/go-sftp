@@ -8,9 +8,11 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	sftp "github.com/moov-io/go-sftp"
 
@@ -44,6 +46,23 @@ func TestMockClient(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
 	require.Equal(t, "/exists.txt", paths[0])
+
+	closed, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	require.NoError(t, client.UploadFile("/closed.txt", closed))
+	require.ErrorIs(t, closed.Close(), os.ErrClosed)
+
+	client.Err = errors.New("bad error")
+	failing, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	require.Error(t, client.UploadFile("/failing.txt", failing))
+	require.ErrorIs(t, failing.Close(), os.ErrClosed)
+	client.Err = nil
+
+	readErr := errors.New("read failed")
+	err = client.UploadFile("/broken.txt", io.NopCloser(iotest.ErrReader(readErr)))
+	require.ErrorIs(t, err, readErr)
+	require.NoFileExists(t, filepath.Join(client.Dir(), "broken.txt"))
 }
 
 func TestMockClient_ListAndOpenFiles(t *testing.T) {
