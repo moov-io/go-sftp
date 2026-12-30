@@ -983,6 +983,7 @@ func (c *client) Open(path string) (*File, error) {
 		Filename: r.Filename,
 		Contents: io.NopCloser(&buf),
 		ModTime:  r.ModTime,
+		fileinfo: r.fileinfo,
 	}, nil
 }
 

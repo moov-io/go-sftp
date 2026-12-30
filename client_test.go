@@ -403,6 +403,11 @@ func runClientTests(t *testing.T, client sftp.Client) {
 		require.NoError(t, err)
 		require.Equal(t, "one\n", string(content))
 
+		info, err := file.Stat()
+		require.NoError(t, err)
+		require.NotNil(t, info)
+		require.Equal(t, int64(len(content)), info.Size())
+
 		require.NoError(t, file.Close())
 	})
 
@@ -428,6 +433,11 @@ func runClientTests(t *testing.T, client sftp.Client) {
 		content, err := io.ReadAll(file.Contents)
 		require.NoError(t, err)
 		require.Equal(t, "one\n", string(content))
+
+		info, err := file.Stat()
+		require.NoError(t, err)
+		require.NotNil(t, info)
+		require.Equal(t, int64(len(content)), info.Size())
 
 		require.NoError(t, file.Close())
 	})
