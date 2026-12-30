@@ -5,12 +5,15 @@
 package go_sftp_test
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 
 	"github.com/moov-io/go-sftp/internal/sftptest"
 	pkgsftp "github.com/pkg/sftp"
@@ -163,6 +166,91 @@ func TestClient_UploadFile_parentDirLookupFails(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "nacha", string(got))
 			require.True(t, tc.wantOnDisk)
+		})
+	}
+}
+
+type openWrites struct {
+	pkgsftp.FileWriter
+	pkgsftp.FileCmder
+
+	setstatErr error
+	open       atomic.Int32
+}
+
+func (o *openWrites) Filewrite(r *pkgsftp.Request) (io.WriterAt, error) {
+	w, err := o.FileWriter.Filewrite(r)
+	if err != nil {
+		return nil, err
+	}
+	o.open.Add(1)
+	return &trackedWriter{WriterAt: w, open: &o.open}, nil
+}
+
+func (o *openWrites) Filecmd(r *pkgsftp.Request) error {
+	if r.Method == "Setstat" && o.setstatErr != nil {
+		return o.setstatErr
+	}
+	return o.FileCmder.Filecmd(r)
+}
+
+type trackedWriter struct {
+	io.WriterAt
+
+	open *atomic.Int32
+}
+
+func (w *trackedWriter) Close() error {
+	w.open.Add(-1)
+	if c, ok := w.WriterAt.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+func TestClient_UploadFile_closesRemoteFile(t *testing.T) {
+	cases := []struct {
+		name       string
+		contents   io.Reader
+		setstatErr error
+		wantErr    string
+	}{
+		{
+			name:     "upload succeeds",
+			contents: strings.NewReader("nacha"),
+		},
+		{
+			name:     "copy fails",
+			contents: iotest.ErrReader(errors.New("read failed")),
+			wantErr:  "sftp: problem copying",
+		},
+		{
+			name:       "chmod fails",
+			contents:   strings.NewReader("nacha"),
+			setstatErr: pkgsftp.ErrSSHFxPermissionDenied,
+			wantErr:    "sftp: problem chmod",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writes := &openWrites{setstatErr: tc.setstatErr}
+			srv := sftptest.StartWithHandlers(t, t.TempDir(), func(h pkgsftp.Handlers) pkgsftp.Handlers {
+				writes.FileWriter = h.FilePut
+				writes.FileCmder = h.FileCmd
+				h.FilePut = writes
+				h.FileCmd = writes
+				return h
+			})
+			client := newClientFromServer(t, srv)
+
+			err := client.UploadFile("/file.ach", io.NopCloser(tc.contents))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Zero(t, writes.open.Load())
 		})
 	}
 }

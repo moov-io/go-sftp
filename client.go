@@ -675,6 +675,7 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 	if fd == nil {
 		return fmt.Errorf("sftp: nil fd opening: %s", path)
 	}
+	defer fd.Close()
 
 	n, err := io.Copy(fd, contents)
 	if err != nil {
