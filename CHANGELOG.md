@@ -1,3 +1,16 @@
+## v0.17.8 (Released 2026-12-31)
+
+BUG FIXES
+
+- client: close the remote file when an upload fails (#393)
+- client: return the file info from `Open` (#394)
+- mock: close the contents and return read errors in `MockClient.UploadFile` (#395)
+
+BUILD
+
+- Update `github.com/moov-io/base` to v0.69.4 (#392)
+- Update GitHub Actions workflow dependencies (#391)
+
 ## v0.17.5 (Released 2026-12-17)
 
 BUILD
