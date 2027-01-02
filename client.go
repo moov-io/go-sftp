@@ -309,6 +309,16 @@ func (c *client) clearConnectionOnError(err error) error {
 	return err
 }
 
+// clearFailedCall is clearConnectionOnError for a call that is not tried again.
+// It connects again in the same way, but it returns err when the new connection
+// works, because the call itself did not finish.
+func (c *client) clearFailedCall(err error) error {
+	if connErr := c.clearConnectionOnError(err); connErr != nil {
+		return connErr
+	}
+	return err
+}
+
 // afterRemoteError reconnects on a lost connection. A failed reconnect is
 // returned so the caller can stop. Other errors leave the current client in
 // place for the next call.
@@ -610,13 +620,13 @@ func (c *client) Delete(path string) error {
 		}
 
 		// The error is something else related to STAT so return that
-		err = c.clearConnectionOnError(err)
+		err = c.clearFailedCall(err)
 		return fmt.Errorf("sftp: delete stat: %w", err)
 	}
 
 	if info != nil {
 		err := conn.Remove(path)
-		err = c.clearConnectionOnError(err)
+		err = c.clearFailedCall(err)
 		if err != nil {
 			return fmt.Errorf("sftp: delete: %w", err)
 		}
@@ -665,7 +675,7 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 	// Some servers don't allow you to open a file for reading and writing at the same time.
 	// For these we follow the pkg/sftp docs to open files for writing (not reading).
 	fd, err := conn.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
-	err = c.clearConnectionOnError(err)
+	err = c.clearFailedCall(err)
 	if err != nil {
 		if mkdirErr != nil && !connectionLost(mkdirErr) {
 			err = errors.Join(err, fmt.Errorf("creating parent dir %s: %w", posixpath.Dir(path), mkdirErr))
@@ -684,7 +694,7 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 
 	if !c.cfg.SkipSyncAfterUpload {
 		err = fd.Sync()
-		err = c.clearConnectionOnError(err)
+		err = c.clearFailedCall(err)
 		if err != nil {
 			// Skip sync if the remote server doesn't support it
 			if !strings.Contains(err.Error(), "SSH_FX_OP_UNSUPPORTED") {
@@ -695,14 +705,14 @@ func (c *client) UploadFile(path string, contents io.ReadCloser) error {
 
 	if !c.cfg.SkipChmodAfterUpload {
 		err := fd.Chmod(0600)
-		err = c.clearConnectionOnError(err)
+		err = c.clearFailedCall(err)
 		if err != nil {
 			return fmt.Errorf("sftp: problem chmod %s: %w", path, err)
 		}
 	}
 
 	err = fd.Close()
-	err = c.clearConnectionOnError(err)
+	err = c.clearFailedCall(err)
 	if err != nil {
 		return fmt.Errorf("sftp: closing %s after writing failed: %w", path, err)
 	}
@@ -892,7 +902,7 @@ func (c *client) openReader(path string, holdOpen bool) (*File, *session, error)
 	}
 
 	fd, err := sess.client.Open(path)
-	err = c.clearConnectionOnError(err)
+	err = c.clearFailedCall(err)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sftp: open %s: %w", path, err)
 	}
